@@ -17,6 +17,7 @@ use crate::verifier::types::{
 };
 use wirm::ir::function::FunctionBuilder;
 use wirm::ir::id::{FunctionID, GlobalID, LocalID, MemoryID};
+use wirm::ir::module::module_types::{AbstractHeapType, HeapType};
 use wirm::ir::types::{BlockType, DataType as WirmType, InitExpr, Value as WirmValue};
 use wirm::module_builder::AddLocal;
 use wirm::opcode::{MacroOpcode, Opcode};
@@ -538,6 +539,8 @@ fn emit_decl_stmt<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 
                 return true;
             }
+
+            let needs_reset = !modifiers.can_skip_reset;
             match &mut addr {
                 Some(addrs) => {
                     let Some(first_addr) = addrs.first() else {
@@ -557,11 +560,11 @@ fn emit_decl_stmt<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
                             true
                         }
                         VarAddr::Local { .. } => {
-                            handle_decl(addr, ty, ctx.locals_tracker, injector)
+                            handle_decl(addr, ty, needs_reset, ctx.locals_tracker, injector)
                         }
                     }
                 }
-                None => handle_decl(addr, ty, ctx.locals_tracker, injector),
+                None => handle_decl(addr, ty, needs_reset, ctx.locals_tracker, injector),
             }
         }
         _ => {
@@ -572,6 +575,7 @@ fn emit_decl_stmt<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 fn handle_decl<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
     addr: &mut Option<Vec<VarAddr>>,
     ty: &DataType,
+    needs_reset: bool,
     locals_tracker: &mut LocalsTracker,
     injector: &mut T,
 ) -> bool {
@@ -579,13 +583,38 @@ fn handle_decl<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
     // emitted at another opcode location. Simply overwrite the previously saved
     // address.
     let wasm_ty = ty.to_wasm_type();
-    let mut addrs = vec![];
-    for ty in wasm_ty.iter() {
-        let id = locals_tracker.use_local(*ty, injector);
+    let mut addrs = Vec::with_capacity(wasm_ty.len());
+    for wty in wasm_ty.iter() {
+        let id = locals_tracker.use_local(*wty, injector);
+        // skip reset if a variable is written to before use
+        if needs_reset {
+            zero_local(*wty, LocalID(id), injector);
+        }
         addrs.push(VarAddr::Local { addr: id });
     }
     *addr = Some(addrs);
     true
+}
+
+fn zero_local<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
+    ty: WirmType,
+    local: LocalID,
+    injector: &mut T,
+) {
+    match ty {
+        WirmType::I32 => injector.i32_const(0),
+        WirmType::I64 => injector.i64_const(0),
+        WirmType::F32 => injector.f32_const(0f32),
+        WirmType::F64 => injector.f64_const(0f64),
+        WirmType::FuncRef | WirmType::FuncRefNull => injector.ref_null(HeapType::Abstract {
+            shared: false,
+            ty: AbstractHeapType::Func,
+        }),
+        other => {
+            unimplemented!("cannot zero-initialize a probe-local wasm local of type {other:?}")
+        }
+    };
+    injector.local_set(local);
 }
 
 /// Ensure a `frame` variable's backing local exists
