@@ -1043,9 +1043,25 @@ fn handle_special_decl(
     // handle var_decorator(s)
     let mut is_report = false;
     let mut is_unshared = false;
+    let mut is_frame = false;
     let decorator_pairs = pairs.next().unwrap().into_inner();
     for pair in decorator_pairs {
         match pair.as_rule() {
+            Rule::FRAME => {
+                if is_frame {
+                    // cannot mark as frame 2x, error
+                    err.parse_error(
+                        Some(
+                            "Marked variable with 'frame' multiple times, should only mark once."
+                                .to_string(),
+                        ),
+                        Some(line_idx.linecol(pair.as_span())),
+                        vec![],
+                        vec![],
+                    )
+                }
+                is_frame = true
+            }
             Rule::REPORT => {
                 if is_report {
                     // cannot mark as report 2x, error
@@ -1080,19 +1096,37 @@ fn handle_special_decl(
                 err.parse_error(
                     Some(UNEXPECTED_ERR_MSG.to_string()),
                     Some(line_idx.linecol(pair.as_span())),
-                    vec![Rule::REPORT, Rule::UNSHARED],
+                    vec![Rule::REPORT, Rule::UNSHARED, Rule::FRAME],
                     vec![rule],
                 );
             }
         }
     }
 
+    // `frame` is a distinct storage class (a per-invocation local) and cannot be
+    // combined with the memory-backed `report`/`unshared` decorators.
+    if is_frame && (is_report || is_unshared) {
+        err.parse_error(
+            Some(
+                "'frame' cannot be combined with 'report' or 'unshared' (different storage)."
+                    .to_string(),
+            ),
+            Some(line_col.clone()),
+            vec![],
+            vec![],
+        );
+    }
+
     // next should be the declaration
     let decl = stmt_from_rule(pairs.next().unwrap(), line_idx, err);
-    // The inner decl is always a VarDecl; promote it to an unshared VarDecl.
+    // The inner decl is always a VarDecl; promote it to the decorated storage class.
     let mut d = decl.first().unwrap().to_owned();
     if let Statement::VarDecl { modifiers, loc, .. } = &mut d {
-        *modifiers = DeclModifiers::unshared(is_report);
+        *modifiers = if is_frame {
+            DeclModifiers::frame()
+        } else {
+            DeclModifiers::unshared(is_report)
+        };
         *loc = Some(Location {
             line_col,
             path: None,

@@ -136,6 +136,16 @@ wasm::call:alt /
 ];
 
 const TYPE_ERROR_SCRIPTS: &[&str] = &[
+    // `frame` variables are not allowed in whamm `fn` bodies (no persistent frame)
+    "fn helper() -> i32 {
+        frame var y: i32;
+        return y;
+    }
+    wasm:func:entry { }",
+    // a `frame` variable can only be referenced inside a probe body, not script global init
+    "frame var w: i32;
+    w = 5;
+    wasm:func:entry { w = w + 1; }",
     // use dynamic state in report variable DeclInit
     "wasm:opcode:drop:before {
         report var s: str = read_str(0, 0, 10);

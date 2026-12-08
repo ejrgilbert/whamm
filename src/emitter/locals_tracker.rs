@@ -6,6 +6,8 @@ use wirm::{DataType, Opcode};
 pub struct LocalsTracker {
     available: HashMap<DataType, Vec<u32>>,
     in_use: HashMap<DataType, Vec<u32>>,
+    /// `frame` variables: dedicated per-function locals keyed by their record id
+    frame: HashMap<usize, Vec<u32>>,
 }
 impl LocalsTracker {
     pub fn use_local<T: AddLocal>(&mut self, ty: DataType, injector: &mut T) -> u32 {
@@ -21,6 +23,21 @@ impl LocalsTracker {
 
         self.add_in_use(ty, id);
         id
+    }
+
+    /// Return the var's frame locals for this function by their record id
+    pub fn use_frame_local<T: AddLocal>(
+        &mut self,
+        rec_id: usize,
+        tys: &[DataType],
+        injector: &mut T,
+    ) -> Vec<u32> {
+        if let Some(ids) = self.frame.get(&rec_id) {
+            return ids.clone();
+        }
+        let ids: Vec<u32> = tys.iter().map(|ty| *injector.add_local(*ty)).collect();
+        self.frame.insert(rec_id, ids.clone());
+        ids
     }
     fn add_in_use(&mut self, ty: DataType, id: u32) {
         self.in_use
@@ -39,6 +56,7 @@ impl LocalsTracker {
     pub fn reset_function(&mut self) {
         self.available.clear();
         self.in_use.clear();
+        self.frame.clear();
     }
 }
 

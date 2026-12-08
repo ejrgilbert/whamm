@@ -872,7 +872,26 @@ impl<'a> TypeChecker<'a> {
                 if let (Some(id), Some(_)) = self.table.lookup_with_scope_id(name) {
                     self.reject_probe_local_read_in_persistent_init(name, loc);
                     if let Some(rec) = self.table.get_record(id) {
-                        if let Record::Var { ty, def, value, .. } = rec {
+                        return if let Record::Var {
+                            ty,
+                            def,
+                            value,
+                            liveness,
+                            ..
+                        } = rec
+                        {
+                            if matches!(liveness, ValueLiveness::Frame)
+                                && (self.in_script_global || self.in_function)
+                            {
+                                self.err.type_check_error(
+                                    format!(
+                                        "`{name}` is a `frame` variable and can only be used \
+                                         inside a probe body."
+                                    ),
+                                    &loc.clone().map(|l| l.line_col),
+                                );
+                                return InferTy::Error;
+                            }
                             *definition = *def;
                             if let Some(val) = value {
                                 // overwrite with a primitive value expression!
@@ -881,9 +900,9 @@ impl<'a> TypeChecker<'a> {
                                     loc: expr.loc().clone(),
                                 };
                             }
-                            return InferTy::Known(ty.clone());
+                            InferTy::Known(ty.clone())
                         } else if let Record::Library { .. } = rec {
-                            return InferTy::Known(DataType::Lib);
+                            InferTy::Known(DataType::Lib)
                         } else {
                             // The identifier resolves to a non-value symbol, so it
                             // can't be used as a variable here.
@@ -896,8 +915,8 @@ impl<'a> TypeChecker<'a> {
                             };
                             self.err
                                 .type_check_error(msg, &loc.clone().map(|l| l.line_col));
-                            return InferTy::Error;
-                        }
+                            InferTy::Error
+                        };
                     }
                 }
                 self.err.type_check_error(
@@ -1617,6 +1636,15 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                 if modifiers.is_unshared {
                     self.err.type_check_error(
                         "Special declarations are not allowed in the functions".to_owned(),
+                        &stmt.loc().clone().map(|l| l.line_col),
+                    );
+                    return None;
+                }
+                if modifiers.is_frame {
+                    self.err.type_check_error(
+                        "`frame` variables are not allowed in functions: a function body has no \
+                         instrumented-function frame to attach to."
+                            .to_owned(),
                         &stmt.loc().clone().map(|l| l.line_col),
                     );
                     return None;

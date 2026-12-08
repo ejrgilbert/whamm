@@ -61,6 +61,15 @@ fn instrument_app_bytes() -> Result<()> {
 }
 
 #[test]
+fn instrument_frame_vars() -> Result<()> {
+    setup_logger();
+    let processed_scripts = setup_tests("core_suite/frame_vars");
+    assert!(!processed_scripts.is_empty());
+    // `frame` vars not implemented in wei yet
+    run_core_suite("frame_vars", processed_scripts, true, false)
+}
+
+#[test]
 fn instrument_no_matches() {
     setup_logger();
     let original_wat_path = "tests/apps/core_suite/handwritten/no_matched_events.wat";

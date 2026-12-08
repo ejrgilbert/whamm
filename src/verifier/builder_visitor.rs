@@ -1,3 +1,4 @@
+#![allow(clippy::too_many_arguments)]
 use crate::common::error::ErrorGen;
 use crate::generator::ast::StackReq;
 use crate::parser::provider_handler::{BoundFunc, BoundVar, Event, Package, Probe, Provider};
@@ -521,6 +522,7 @@ impl SymbolTableBuilder<'_, '_> {
         definition: Definition,
         requires: Vec<String>,
         loc: Option<Location>,
+        liveness: ValueLiveness,
     ) {
         // If bound var/user var shadow each other
         let is_bound_var_shadow =
@@ -540,7 +542,7 @@ impl SymbolTableBuilder<'_, '_> {
                 def: definition,
                 addr: None,
                 fold_class: FoldClass::default(),
-                liveness: ValueLiveness::Persistent,
+                liveness,
                 requires,
                 loc,
             },
@@ -591,6 +593,7 @@ impl SymbolTableBuilder<'_, '_> {
                         *lifetime,
                         requires.clone(),
                         None,
+                        ValueLiveness::Persistent,
                     );
                 } else {
                     // Add derived globals to the probe body itself (to calculate the value)
@@ -605,6 +608,7 @@ impl SymbolTableBuilder<'_, '_> {
                     *lifetime,
                     requires.clone(),
                     None,
+                    ValueLiveness::Persistent,
                 );
             }
         }
@@ -781,16 +785,20 @@ impl WhammVisitorMut<()> for SymbolTableBuilder<'_, '_> {
                 ..
             } = stmt
             {
-                // Add global variable to script globals (triggers the init_generator to emit them!)
-                script.globals.insert(
-                    name.clone(),
-                    Global {
-                        def: Definition::User,
-                        report: modifiers.is_report,
-                        ty: ty.clone(),
-                        value: None,
-                    },
-                );
+                // `frame` vars are materialized as per-function Wasm locals at emit time,
+                // not as module globals
+                if !modifiers.is_frame {
+                    // Add global variable to script globals (triggers the init_generator to emit them!)
+                    script.globals.insert(
+                        name.clone(),
+                        Global {
+                            def: Definition::User,
+                            report: modifiers.is_report,
+                            ty: ty.clone(),
+                            value: None,
+                        },
+                    );
+                }
             }
             self.visit_stmt(stmt)
         });
@@ -969,9 +977,15 @@ impl WhammVisitorMut<()> for SymbolTableBuilder<'_, '_> {
                     ty,
                     name,
                     definition,
+                    modifiers,
                     loc,
                     ..
                 } => {
+                    let liveness = if modifiers.is_frame {
+                        ValueLiveness::Frame
+                    } else {
+                        ValueLiveness::Persistent
+                    };
                     // Add symbol to table
                     self.add_global(
                         ty.clone(),
@@ -980,6 +994,7 @@ impl WhammVisitorMut<()> for SymbolTableBuilder<'_, '_> {
                         *definition,
                         Vec::new(),
                         loc.clone(),
+                        liveness,
                     );
                 }
                 _ => {}

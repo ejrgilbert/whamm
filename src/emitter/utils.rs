@@ -485,8 +485,13 @@ fn emit_decl_stmt<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
             ty,
             name,
             definition,
+            modifiers,
             ..
         } => {
+            if modifiers.is_frame {
+                // don't allocate frame vars at decl, lazily allocate on first read/write
+                return true;
+            }
             // look up in symbol table
             let var_rec_id = match ctx.table.lookup(name) {
                 Some(rec_id) => rec_id,
@@ -581,6 +586,35 @@ fn handle_decl<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
     }
     *addr = Some(addrs);
     true
+}
+
+/// Ensure a `frame` variable's backing local exists
+fn ensure_frame_local<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
+    name: &str,
+    injector: &mut T,
+    ctx: &mut EmitCtx,
+) {
+    let Some(rec_id) = ctx.table.lookup(name) else {
+        return;
+    };
+    let wasm_tys = match ctx.table.get_record(rec_id) {
+        Some(Record::Var {
+            liveness: ValueLiveness::Frame,
+            ty,
+            ..
+        }) => ty.to_wasm_type(),
+        _ => return,
+    };
+    let ids = ctx
+        .locals_tracker
+        .use_frame_local(rec_id, &wasm_tys, injector);
+    if let Some(Record::Var { addr, .. }) = ctx.table.get_record_mut(rec_id) {
+        *addr = Some(
+            ids.into_iter()
+                .map(|addr| VarAddr::Local { addr })
+                .collect(),
+        );
+    }
 }
 
 fn emit_unshared_decl_stmt(stmt: &Statement, ctx: &mut EmitCtx) -> bool {
@@ -863,6 +897,15 @@ fn emit_set<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
     injector: &mut T,
     ctx: &mut EmitCtx,
 ) -> bool {
+    // If writing a frame var, make sure this function's dedicated local exists first.
+    match var_id {
+        Expr::VarId { name, .. } => ensure_frame_local(name, injector, ctx),
+        Expr::TupleGet { .. } => {
+            ensure_frame_local(&collect_tuple_get_chain(var_id).0, injector, ctx)
+        }
+        _ => {}
+    }
+
     if let Expr::TupleGet { .. } = var_id {
         // Setting a specific tuple element: compute the wasm address range and set
         let (root_name, indices) = collect_tuple_get_chain(var_id);
@@ -1224,6 +1267,8 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
             is_success
         }
         Expr::VarId { name, .. } => {
+            // If reading a frame var, make sure this function's dedicated local exists first.
+            ensure_frame_local(name, injector, ctx);
             let addr = match ctx.table.lookup_var_mut(name, true) {
                 Some(Record::Var { addr, def, .. }) => {
                     if matches!(def, Definition::CompilerStatic) && addr.is_none() {

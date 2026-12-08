@@ -739,6 +739,8 @@ pub enum ValueLiveness {
     ProbeLocal,
     /// available for the whole module run (globals/report/unshared)
     Persistent,
+    /// lives on the instrumented function's frame (a Wasm local)
+    Frame,
 }
 impl ValueLiveness {
     /// Liveness of a probe-scoped variable declared with the given modifiers and type
@@ -746,6 +748,8 @@ impl ValueLiveness {
         if matches!(ty, DataType::Map { .. }) {
             // only map entries are readable values, written in the probe scope
             Self::ProbeLocal
+        } else if modifiers.is_frame {
+            Self::Frame
         } else if modifiers.is_report || modifiers.is_unshared {
             Self::Persistent
         } else {
