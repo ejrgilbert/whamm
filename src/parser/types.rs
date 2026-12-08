@@ -1688,6 +1688,9 @@ pub struct DeclModifiers {
     /// True when the variable's storage lives on the instrumented function's frame
     /// (a Wasm local): one instance per function invocation, reset on each entry.
     pub is_frame: bool,
+    /// When true, this var is written before it is first read, so its local
+    /// doesn't require reset before use (if local is reused across probes)
+    pub can_skip_reset: bool,
 }
 impl DeclModifiers {
     pub fn unshared(is_report: bool) -> Self {
@@ -1695,6 +1698,7 @@ impl DeclModifiers {
             is_unshared: true,
             is_report,
             is_frame: false,
+            can_skip_reset: false,
         }
     }
     pub fn frame() -> Self {
@@ -1702,6 +1706,7 @@ impl DeclModifiers {
             is_unshared: false,
             is_report: false,
             is_frame: true,
+            can_skip_reset: false,
         }
     }
     /// Whether this variable would be stored in linear memory
