@@ -144,7 +144,8 @@ decrementor = { (get_map | ID) ~ "--"}
 // var ops
 REPORT = @{ "report" }
 UNSHARED = @{ "unshared" }
-var_decorators = { ( REPORT | UNSHARED )+ }
+FRAME = @{ "frame" }
+var_decorators = { ( REPORT | UNSHARED | FRAME )+ }
 special_decl = { var_decorators ~ decl }
 assignment = { (get_map | get_tuple | ID) ~ "=" ~ assignment_rhs }
 decl = { "var" ~ !RESERVED_KEYWORDS ~ ID ~ ":" ~ TYPE  }

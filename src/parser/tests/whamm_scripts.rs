@@ -305,6 +305,21 @@ wasm:opcode:br:before {
         report unshared var c: i32;
         wasm::br:before {}
     "#,
+    // frame variables (script-scope shared + probe-scope)
+    r#"
+        frame var total: i32;
+        wasm:func:entry {
+            total = 0;
+        }
+        wasm:opcode:call:before {
+            frame var calls: i32;
+            calls++;
+            total = total + calls;
+        }
+        wasm:func:exit {
+            total = total + 1;
+        }
+    "#,
     // Comments
     r#"
 /* comment */
@@ -454,6 +469,14 @@ wasm:opcode:call(arg0: i32):before {
     // globals
     r#"
 var count: map<i32, i32>;
+    "#,
+    // `frame` cannot be combined with the memory-backed decorators
+    r#"
+report frame var x: i32;
+wasm::br:before { }
+    "#,
+    r#"
+wasm::br:before { unshared frame var x: i32; }
     "#,
     // Variations of PROBE_RULE
     "wasm:opcode:call:alt: { }",

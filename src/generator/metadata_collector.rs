@@ -557,13 +557,15 @@ impl<'a> MetadataCollector<'a> {
                 init,
                 loc,
             } => {
-                // Classify fold-eligibility: only a plain (non-report/unshared) user
+                // Classify fold-eligibility: only a plain (non-report/unshared/frame) user
                 // var whose sole definition is a constant may be inlined at its reads.
-                // Report/unshared vars are runtime-global-backed and keep the
+                // Report/unshared vars are runtime-global-backed and frame vars are
+                // runtime-local-backed (shared across probe firings), so both keep the
                 // NotFoldable default.
                 if matches!(definition, Definition::User)
                     && !modifiers.is_report
                     && !modifiers.is_unshared
+                    && !modifiers.is_frame
                 {
                     self.classify_var_decl(name, init.is_some());
                 }

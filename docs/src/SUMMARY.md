@@ -18,6 +18,7 @@
     - [Report Variables](intro/syntax/report_vars.md)
     - [Unshared Variables](intro/syntax/unshared_vars.md)
     - [Shared Variables](intro/syntax/shared_vars.md)
+    - [Frame Variables](intro/syntax/frame_vars.md)
     - [Probes](intro/syntax/probes.md)
     - [Scripts](intro/syntax/scripts.md)
   - [Events](intro/events.md)

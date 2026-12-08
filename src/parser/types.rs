@@ -1685,12 +1685,23 @@ pub struct DeclModifiers {
     /// True when the per-probe-instance variable's final value is reported at script exit.
     /// Only meaningful when `is_unshared` is true.
     pub is_report: bool,
+    /// True when the variable's storage lives on the instrumented function's frame
+    /// (a Wasm local): one instance per function invocation, reset on each entry.
+    pub is_frame: bool,
 }
 impl DeclModifiers {
     pub fn unshared(is_report: bool) -> Self {
         Self {
             is_unshared: true,
             is_report,
+            is_frame: false,
+        }
+    }
+    pub fn frame() -> Self {
+        Self {
+            is_unshared: false,
+            is_report: false,
+            is_frame: true,
         }
     }
     /// Whether this variable would be stored in linear memory
