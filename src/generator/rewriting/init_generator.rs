@@ -125,8 +125,12 @@ impl GeneratingVisitor for InitGenerator<'_, '_, '_> {
         self.emitter.table.enter_named_scope(name);
     }
 
-    fn enter_scope(&mut self) {
-        self.emitter.enter_scope();
+    fn enter_scope_by_id(&mut self, id: usize) {
+        self.emitter.table.enter_scope_by_id(id);
+    }
+
+    fn pop_scope(&mut self) {
+        self.emitter.table.pop_scope();
     }
 
     fn exit_scope(&mut self) {

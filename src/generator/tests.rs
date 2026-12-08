@@ -64,31 +64,25 @@ fn get_pred(whamm: &Whamm) -> &Expr {
         .unwrap()
 }
 
-fn move_through_scopes_til_match(desired_ty: ScopeType, table: &mut SymbolTable) {
-    while table.get_curr_scope().unwrap().ty != desired_ty {
-        table.exit_scope();
-        table.enter_scope();
-    }
+fn enter_child_of_type(desired_ty: ScopeType, table: &mut SymbolTable) {
+    assert!(
+        table.enter_first_child_of_type(desired_ty),
+        "no child scope of type {desired_ty:?} under the current scope"
+    );
 }
 
 fn hardcode_compiler_constants(table: &mut SymbolTable) {
-    table.enter_scope();
-    move_through_scopes_til_match(ScopeType::Script, table);
+    // Descend from the (whamm) root to the first script → provider → package → event scope.
+    enter_child_of_type(ScopeType::Script, table);
     debug!("Scope name: {}", table.get_curr_scope().unwrap().name);
     // enter wasm scope
-    table.enter_scope();
-    move_through_scopes_til_match(ScopeType::Provider, table);
+    enter_child_of_type(ScopeType::Provider, table);
     debug!("Scope name: {}", table.get_curr_scope().unwrap().name);
     // enter opcode scope
-    table.enter_scope();
-    move_through_scopes_til_match(ScopeType::Package, table);
+    enter_child_of_type(ScopeType::Package, table);
     debug!("Scope name: {}", table.get_curr_scope().unwrap().name);
     // enter call scope
-    table.enter_scope();
-    while table.get_curr_scope().unwrap().ty != ScopeType::Event {
-        table.exit_scope();
-        table.enter_scope();
-    }
+    enter_child_of_type(ScopeType::Event, table);
 
     // define target_fn_type
     let target_fn_type = get_rec(table, "target_fn_type");

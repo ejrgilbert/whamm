@@ -13,8 +13,8 @@ use crate::verifier::verifier::InferTy;
 /// as needed, then delegate from your `WhammVisitorMut` `visit_provider` /
 /// `visit_package` / `visit_event` impls to the corresponding `do_visit_*` helper.
 pub trait VerifierVisitorTyped {
-    fn enter_named_scope(&mut self, name: &str);
-    fn exit_scope(&mut self);
+    fn enter_scope_by_id(&mut self, id: usize);
+    fn pop_scope(&mut self);
     fn get_rule_tracker_mut(&mut self) -> &mut RuleTracker;
 
     /// Called after entering scope and pushing the rule, before visiting children.
@@ -29,13 +29,13 @@ pub trait VerifierVisitorTyped {
         Self: WhammVisitorMut<Option<InferTy>> + Sized,
     {
         let name = provider.def.name.clone();
-        self.enter_named_scope(&name);
+        self.enter_scope_by_id(provider.scope_id);
         self.get_rule_tracker_mut().push(&name);
         self.before_children_provider(provider);
         provider.packages.values_mut().for_each(|package| {
             self.visit_package(package);
         });
-        self.exit_scope();
+        self.pop_scope();
         self.get_rule_tracker_mut().pop();
         None
     }
@@ -45,13 +45,13 @@ pub trait VerifierVisitorTyped {
         Self: WhammVisitorMut<Option<InferTy>> + Sized,
     {
         let name = format!(":{}", package.def.name);
-        self.enter_named_scope(&package.def.name.clone());
+        self.enter_scope_by_id(package.scope_id);
         self.get_rule_tracker_mut().push(&name);
         self.before_children_package(package);
         package.events.values_mut().for_each(|event| {
             self.visit_event(event);
         });
-        self.exit_scope();
+        self.pop_scope();
         self.get_rule_tracker_mut().pop();
         None
     }
@@ -61,7 +61,7 @@ pub trait VerifierVisitorTyped {
         Self: WhammVisitorMut<Option<InferTy>> + Sized,
     {
         let name = format!(":{}", event.def.name);
-        self.enter_named_scope(&event.def.name.clone());
+        self.enter_scope_by_id(event.scope_id);
         self.get_rule_tracker_mut().push(&name);
         self.before_children_event(event);
         event.probes.values_mut().for_each(|probes| {
@@ -69,7 +69,7 @@ pub trait VerifierVisitorTyped {
                 self.visit_probe(probe);
             });
         });
-        self.exit_scope();
+        self.pop_scope();
         self.get_rule_tracker_mut().pop();
         None
     }

@@ -1,7 +1,5 @@
 use crate::generator::ast::StackReq;
-use crate::parser::types::{
-    CallKind, DataType, DeclModifiers, Definition, FnId, Location, ProbeRule, Value,
-};
+use crate::parser::types::{CallKind, DataType, DeclModifiers, Definition, FnId, Location, Value};
 use pest::error::LineColLocation;
 use std::collections::HashMap;
 use std::fmt;
@@ -14,6 +12,7 @@ const UNEXPECTED_ERR_MSG: &str =
 pub struct SymbolTable {
     pub scopes: Vec<Scope>,
     curr_scope: usize, // indexes into this::scopes
+    scope_stack: Vec<usize>,
 
     pub records: Vec<Record>,
     pub curr_rec: usize, // indexes into this::records
@@ -25,8 +24,24 @@ impl SymbolTable {
         SymbolTable {
             scopes: vec![root_scope],
             curr_scope: 0,
+            scope_stack: vec![],
             records: vec![],
             curr_rec: 0,
+        }
+    }
+
+    pub fn curr_scope_id(&self) -> usize {
+        self.curr_scope
+    }
+
+    pub fn enter_scope_by_id(&mut self, id: usize) {
+        self.scope_stack.push(self.curr_scope);
+        self.curr_scope = id;
+    }
+
+    pub fn pop_scope(&mut self) {
+        if let Some(prev) = self.scope_stack.pop() {
+            self.curr_scope = prev;
         }
     }
 
@@ -62,9 +77,7 @@ impl SymbolTable {
 
     pub fn reset(&mut self) {
         self.curr_scope = 0;
-        for scope in self.scopes.iter_mut() {
-            scope.reset();
-        }
+        self.scope_stack.clear();
     }
 
     /// Enter a child scope by name in O(1) via `Scope::child_by_name`.
@@ -77,49 +90,11 @@ impl SymbolTable {
     pub fn enter_named_scope(&mut self, scope_name: &str) -> bool {
         let curr_id = self.curr_scope;
         if let Some(&child_id) = self.scopes[curr_id].child_by_name.get(scope_name) {
-            self.scopes[child_id].reset();
             self.curr_scope = child_id;
             true
         } else {
             false
         }
-    }
-
-    pub fn enter_scope_via_rule(
-        &mut self,
-        script_id: &str,
-        probe_rule: &ProbeRule,
-        scope_id: usize,
-    ) -> bool {
-        let mut is_success = true;
-
-        self.reset();
-        is_success &= self.enter_named_scope(script_id);
-        if let Some(provider) = &probe_rule.provider {
-            is_success &= self.enter_named_scope(&provider.name);
-            if let Some(package) = &probe_rule.package {
-                is_success &= self.enter_named_scope(&package.name);
-                if let Some(event) = &probe_rule.event {
-                    is_success &= self.enter_named_scope(&event.name);
-                    if let Some(mode) = &probe_rule.mode {
-                        is_success &= self.enter_named_scope(&mode.name);
-                        is_success &= self.enter_named_scope(&scope_id.to_string());
-                    }
-                }
-            }
-        }
-        is_success
-    }
-
-    pub fn enter_scope(&mut self) {
-        let curr_scope = self.get_curr_scope_mut().unwrap();
-        if curr_scope.has_next() {
-            if let Some(n) = curr_scope.next_child() {
-                self.curr_scope = *n;
-            }
-            return;
-        }
-        self.add_and_enter_new_scope()
     }
 
     pub fn exit_scope(&mut self) {
@@ -134,21 +109,12 @@ impl SymbolTable {
         }
     }
 
-    // Used when we want to force the addition of a new scope (even when we
-    // haven't visited the children)
+    // Used to create and enter a new child scope under the current scope.
     pub fn add_and_enter_new_scope(&mut self) {
         let new_id = self.scopes.len();
 
-        let curr_scope = self.get_curr_scope_mut().unwrap();
-        // Will need to create a new next scope
-        // Store new scope in the current scope's children
-        curr_scope.add_child(new_id);
-
-        // Does not have next child, create it
-        let new_scope = Scope::new(new_id, "".to_string(), ScopeType::Null, Some(curr_scope.id));
-
-        // current scope's next pointer should be pushed to the end
-        curr_scope.next = curr_scope.children.len();
+        let parent_id = self.curr_scope;
+        let new_scope = Scope::new(new_id, "".to_string(), ScopeType::Null, Some(parent_id));
 
         // Add new scope
         self.scopes.push(new_scope);
@@ -524,6 +490,27 @@ impl SymbolTable {
     }
 }
 
+impl SymbolTable {
+    /// Enter the first child scope of the current scope with the given type.
+    /// Returns false (leaving `curr_scope` unchanged) if no such child exists.
+    /// Scans scopes in id order (= creation order), so "first" is the earliest-created child.
+    #[cfg(test)]
+    pub fn enter_first_child_of_type(&mut self, ty: ScopeType) -> bool {
+        let curr_id = self.curr_scope;
+        let child = self
+            .scopes
+            .iter()
+            .find(|s| s.parent == Some(curr_id) && s.ty == ty)
+            .map(|s| s.id);
+        if let Some(child_id) = child {
+            self.curr_scope = child_id;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub fn line_col_from_loc(loc: &Option<Location>) -> Option<LineColLocation> {
     loc.as_ref()
         .map(|Location { line_col, .. }| line_col.clone())
@@ -536,13 +523,8 @@ pub struct Scope {
     pub ty: ScopeType,
 
     parent: Option<usize>, // indexes into SymbolTable::scopes
-    children: Vec<usize>,  // indexes into SymbolTable::scopes
-    next: usize,           // indexes into this::children
 
-    /// Maps child scope name → child scope id for O(1) `enter_named_scope` lookups.
-    /// Populated lazily by `SymbolTable::set_curr_scope_info` during the build pass;
-    /// `enter_named_scope` previously did an O(n) scan of `children` on every
-    /// re-traversal (verifier, metadata_collector, generator).
+    /// Maps child scope name to its scope ID
     child_by_name: HashMap<String, usize>, // indexes into SymbolTable::scopes
 
     pub containing_script: Option<usize>, // indexes into SymbolTable::records
@@ -556,37 +538,11 @@ impl Scope {
             ty,
 
             containing_script: None,
-            next: 0,
             parent,
-            children: vec![],
             child_by_name: HashMap::new(),
 
             records: HashMap::new(),
         }
-    }
-
-    // Scoping operations
-
-    pub fn add_child(&mut self, id: usize) {
-        self.children.push(id);
-    }
-
-    pub fn has_next(&self) -> bool {
-        self.next < self.children.len()
-    }
-
-    pub fn next_child(&mut self) -> Option<&usize> {
-        if !self.has_next() {
-            unreachable!("{UNEXPECTED_ERR_MSG} Scope::next_child() should never be called without first checking that there is one.");
-        }
-
-        let next_child = self.children.get(self.next).unwrap();
-        self.next += 1;
-        Some(next_child)
-    }
-
-    pub fn reset(&mut self) {
-        self.next = 0;
     }
 
     // Record operations
@@ -601,7 +557,7 @@ impl Scope {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ScopeType {
     Whamm,
     Script,

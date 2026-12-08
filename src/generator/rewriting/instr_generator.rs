@@ -204,20 +204,8 @@ impl<'a, 'ir> InstrGenerator<'a, 'ir> {
                 for (probe_rule, probe, mode) in loc_info.probes.iter() {
                     // Enter the scope for this matched probe
                     self.set_curr_loc(probe_rule, probe);
-
-                    // enter mode scope
-                    assert!(
-                        self.emitter.enter_scope_via_rule(
-                            &probe.script_id.to_string(),
-                            probe_rule,
-                            probe.scope_id
-                        ),
-                        "Failed to enter scope: {}",
-                        probe_rule
-                    );
-                    self.emitter
-                        .table
-                        .enter_named_scope(&probe.probe_number.to_string()); // enter probe scope
+                    // enter the probe scope directly via its stable id
+                    self.emitter.table.enter_scope_by_id(probe.scope_id);
 
                     // Initialize the symbol table with the metadata at this program point
                     add_to_table(&loc_info, &mut self.emitter);
@@ -238,6 +226,7 @@ impl<'a, 'ir> InstrGenerator<'a, 'ir> {
                         if let Some(pred_as_bool) = ExprFolder::get_single_bool(&folded) {
                             if !pred_as_bool {
                                 // predicate is reduced to false, short-circuit!
+                                self.emitter.table.pop_scope();
                                 continue;
                             }
                         }
@@ -295,6 +284,7 @@ impl<'a, 'ir> InstrGenerator<'a, 'ir> {
                     // Now that we've emitted this probe, reset the symbol table's static/dynamic
                     // data defined for this instr
                     self.emitter.reset_table_data(&loc_info);
+                    self.emitter.table.pop_scope();
                 }
 
                 // Inject the on-exit flush AFTER the matched probes so that the final

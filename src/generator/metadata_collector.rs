@@ -791,6 +791,7 @@ impl WhammVisitor<()> for MetadataCollector<'_> {
                 self.curr_probe = Probe::new(
                     self.rule_tracker.get_owned(),
                     probe.id,
+                    probe.mode_probe_idx,
                     probe.scope_id,
                     self.curr_script.id,
                     probe.loc.clone(),
@@ -820,8 +821,7 @@ impl WhammVisitor<()> for MetadataCollector<'_> {
     }
 
     fn visit_probe(&mut self, probe: &ParserProbe) {
-        let _ = self.table.enter_named_scope(&probe.kind.name()); // enter mode scope
-        let _ = self.table.enter_named_scope(&probe.scope_id.to_string()); // enter probe scope
+        self.table.enter_scope_by_id(probe.scope_id); // enter probe scope directly
         self.rule_tracker.push(&format!(":{}", probe.kind.name()));
 
         if self.config.as_monitor_module {
@@ -859,8 +859,7 @@ impl WhammVisitor<()> for MetadataCollector<'_> {
         self.curr_probe.metadata.body_args.process_stack_reqs();
         self.visiting = Visiting::None;
 
-        self.table.exit_scope(); // exit the mode scope
-        self.table.exit_scope(); // exit the probe scope
+        self.table.pop_scope(); // exit the probe scope
         self.rule_tracker.pop();
     }
 

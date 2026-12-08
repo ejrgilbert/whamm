@@ -57,6 +57,7 @@ fn emit_needed_funcs(
                 params: vec![],
                 results: DataType::Boolean,
                 body: Default::default(),
+                scope_id: 0,
             },
         ) {
             injected_funcs.push(fid);
@@ -96,7 +97,8 @@ pub trait GeneratingVisitor: WhammVisitorMut<bool> {
     }
     fn set_curr_loc(&mut self, loc: LocationData);
     fn enter_named_scope(&mut self, name: &str);
-    fn enter_scope(&mut self);
+    fn enter_scope_by_id(&mut self, id: usize);
+    fn pop_scope(&mut self);
     fn exit_scope(&mut self);
     fn lookup_var_mut(&mut self, name: &str) -> Option<&mut Record>;
     fn visit_stmts(&mut self, stmts: &mut [Statement]) -> bool {
@@ -205,7 +207,7 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
         self.set_curr_loc(LocationData::Global {
             script_id: script.id,
         });
-        self.enter_scope();
+        self.enter_scope_by_id(script.scope_id);
         self.append_context_name(format!(":script{}", script.id));
         let mut is_success = true;
 
@@ -222,14 +224,14 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
             is_success &= self.visit_provider(provider);
         });
 
-        self.exit_scope();
+        self.pop_scope();
         // Remove from `context_name`
         self.remove_last_context();
         is_success
     }
 
     fn visit_provider(&mut self, provider: &mut Provider) -> bool {
-        self.enter_scope();
+        self.enter_scope_by_id(provider.scope_id);
         self.append_context_name(format!(":{}", provider.def.name));
         let mut is_success = true;
 
@@ -249,13 +251,13 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
             is_success &= self.visit_package(package);
         });
 
-        self.exit_scope();
+        self.pop_scope();
         self.remove_last_context();
         is_success
     }
 
     fn visit_package(&mut self, package: &mut Package) -> bool {
-        self.enter_scope();
+        self.enter_scope_by_id(package.scope_id);
         self.append_context_name(format!(":{}", package.def.name));
         let mut is_success = true;
 
@@ -275,13 +277,13 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
             is_success &= self.visit_event(event);
         });
 
-        self.exit_scope();
+        self.pop_scope();
         self.remove_last_context();
         is_success
     }
 
     fn visit_event(&mut self, event: &mut Event) -> bool {
-        self.enter_scope();
+        self.enter_scope_by_id(event.scope_id);
         self.append_context_name(format!(":{}", event.def.name));
         let mut is_success = true;
 
@@ -304,13 +306,13 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
         // 3. visit the AFTER probes
         self.visit_after_probes(event);
 
-        self.exit_scope();
+        self.pop_scope();
         self.remove_last_context();
         is_success
     }
 
     fn visit_probe(&mut self, probe: &mut Probe) -> bool {
-        self.enter_scope();
+        self.enter_scope_by_id(probe.scope_id);
         self.append_context_name(format!(":{}", probe.kind.name()));
         let mut is_success = true;
 
@@ -338,13 +340,13 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
             is_success &= self.visit_stmts(body.stmts.as_mut_slice());
         }
 
-        self.exit_scope();
+        self.pop_scope();
         self.remove_last_context();
         is_success
     }
 
     fn visit_fn(&mut self, f: &mut Fn) -> bool {
-        self.enter_scope();
+        self.enter_scope_by_id(f.scope_id);
         let mut is_success = true;
         if f.def == Definition::CompilerDynamic {
             // skip, already handled
@@ -363,7 +365,7 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
             is_success &= self.visit_block(&mut f.body);
             self.emit_func(f);
         }
-        self.exit_scope();
+        self.pop_scope();
         is_success
     }
 

@@ -423,6 +423,7 @@ pub fn handle_fn_def(
         params,
         body,
         results: return_ty,
+        scope_id: 0,
     });
 }
 

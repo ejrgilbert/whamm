@@ -7,9 +7,8 @@ use crate::generator::{create_curr_loc, emit_needed_funcs, GeneratingVisitor};
 use crate::lang_features::alloc_vars::wei::UnsharedVarHandler;
 use crate::lang_features::libraries::core::io::io_adapter::IOAdapter;
 use crate::lang_features::report_vars::LocationData;
-use crate::parser;
 use crate::parser::types::{
-    Block, CallKind, DataType, Expr, Location, RulePart, Statement, Value, WhammVisitorMut,
+    Block, CallKind, DataType, Expr, Location, Statement, Value, WhammVisitorMut,
 };
 use crate::verifier::types::Record;
 use std::collections::{HashMap, HashSet};
@@ -111,25 +110,9 @@ impl WeiGenerator<'_, '_, '_> {
         probes.sort_by_key(|p| p.probe_number);
         script.probes = merge_overlapping_probes(probes);
         script.probes.iter_mut().for_each(|probe| {
-            let probe_rule: crate::emitter::rewriting::rules::ProbeRule = (&probe.rule).into();
-            assert!(
-                self.emitter.table.enter_scope_via_rule(
-                    &self.curr_script_id.to_string(),
-                    &parser::types::ProbeRule {
-                        provider: probe_rule.provider.clone(),
-                        package: probe_rule.package.clone(),
-                        event: probe_rule.event.clone(),
-                        mode: Some(RulePart::new(
-                            probe_rule.mode.as_ref().unwrap().name(),
-                            None,
-                        )),
-                    },
-                    probe.scope_id,
-                ),
-                "Failed to enter scope"
-            );
+            self.emitter.table.enter_scope_by_id(probe.scope_id);
             self.visit_probe(probe);
-            self.emitter.table.exit_scope();
+            self.emitter.table.pop_scope();
         });
         self.exit_scope();
     }
@@ -484,8 +467,12 @@ impl GeneratingVisitor for WeiGenerator<'_, '_, '_> {
         self.emitter.table.enter_named_scope(name);
     }
 
-    fn enter_scope(&mut self) {
-        self.emitter.enter_scope();
+    fn enter_scope_by_id(&mut self, id: usize) {
+        self.emitter.table.enter_scope_by_id(id);
+    }
+
+    fn pop_scope(&mut self) {
+        self.emitter.table.pop_scope();
     }
 
     fn exit_scope(&mut self) {
@@ -602,12 +589,12 @@ fn probe_merge_key(probe: &Probe) -> String {
 
     // Probes with non-trivial predicates produce unique export names based on
     // the pred function's FID, so they must never be merged with each other.
-    // Include the probe's scope_id to make each predicated probe's key unique.
+    // Include `mode_probe_idx` to make each predicated probe's key unique.
     if has_pred_fn {
         return format!(
             "{}|unique_pred:{}",
             probe.rule.to_string(true),
-            probe.scope_id
+            probe.mode_probe_idx
         );
     }
 
@@ -655,6 +642,7 @@ fn merge_probe_group(mut probes: Vec<Probe>) -> Probe {
     let mut merged = Probe {
         rule: first.rule.clone(),
         probe_number: first.probe_number,
+        mode_probe_idx: first.mode_probe_idx,
         scope_id: first.scope_id,
         script_id: first.script_id,
         loc: first.loc.clone(),
