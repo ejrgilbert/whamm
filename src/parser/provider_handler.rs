@@ -60,6 +60,7 @@ pub struct Provider {
     // the script so that injection at a shared bytecode location respects script order.
     pub(crate) packages: IndexMap<String, Package>,
     next_id: u32,
+    pub(crate) scope_id: usize,
 }
 impl Provider {
     pub fn new(def: Def) -> Self {
@@ -67,6 +68,7 @@ impl Provider {
             def,
             packages: IndexMap::new(),
             next_id: 0,
+            scope_id: 0,
         }
     }
     pub fn add_probes(
@@ -101,12 +103,14 @@ pub struct Package {
     // IndexMap instead of HashMap: iteration order must match the order probes appear in
     // the script so that injection at a shared bytecode location respects script order.
     pub(crate) events: IndexMap<String, Event>,
+    pub(crate) scope_id: usize,
 }
 impl Package {
     pub fn new(def: Def) -> Self {
         Self {
             def,
             events: IndexMap::new(),
+            scope_id: 0,
         }
     }
     pub fn add_probes(
@@ -150,12 +154,14 @@ pub struct Event {
     // IndexMap instead of HashMap: iteration order must match the order probes appear in
     // the script so that injection at a shared bytecode location respects script order.
     pub(crate) probes: IndexMap<ModeKind, Vec<Probe>>,
+    pub(crate) scope_id: usize,
 }
 impl Event {
     pub fn new(def: Def) -> Self {
         Self {
             def,
             probes: IndexMap::new(),
+            scope_id: 0,
         }
     }
     pub fn add_probes(
@@ -190,6 +196,7 @@ impl Event {
 
             probes.push(Probe {
                 id: *next_id,
+                mode_probe_idx: 0,
                 scope_id: 0,
                 kind: matched_mode.kind.clone(),
                 def: matched_mode.def.clone(),
@@ -863,6 +870,7 @@ impl CheckedFrom<BoundFuncYml> for BoundFunc {
                 params,
                 results,
                 body: Block::default(),
+                scope_id: 0,
             },
             req_args: StackReq::new(value.req_args),
             engine_only: value.engine_only.unwrap_or(false),
@@ -929,7 +937,8 @@ trait MatchOn {
 pub struct Probe {
     // The ID of the probe (in order of placement in script)
     pub id: u32,
-    // The ID used to identify this probe's scope in the symbol table
+    /// This probe's index among probes sharing its exact rule/mode
+    pub mode_probe_idx: usize,
     pub scope_id: usize,
     pub kind: ModeKind,
     pub def: Def,

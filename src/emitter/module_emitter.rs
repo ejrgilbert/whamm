@@ -80,9 +80,6 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
     // ==== SYMBOL TABLE LOGIC ====
     // ============================
 
-    pub(crate) fn enter_scope(&mut self) {
-        self.table.enter_scope()
-    }
     pub(crate) fn exit_scope(&mut self) {
         self.table.exit_scope()
     }

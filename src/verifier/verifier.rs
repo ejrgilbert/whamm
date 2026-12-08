@@ -1445,12 +1445,12 @@ impl<'a> TypeChecker<'a> {
 }
 
 impl VerifierVisitorTyped for TypeChecker<'_> {
-    fn enter_named_scope(&mut self, name: &str) {
-        let _ = self.table.enter_named_scope(name);
+    fn enter_scope_by_id(&mut self, id: usize) {
+        self.table.enter_scope_by_id(id);
     }
 
-    fn exit_scope(&mut self) {
-        self.table.exit_scope();
+    fn pop_scope(&mut self) {
+        self.table.pop_scope();
     }
 
     fn get_rule_tracker_mut(&mut self) -> &mut RuleTracker {
@@ -1520,8 +1520,7 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
     }
 
     fn visit_probe(&mut self, probe: &mut Probe) -> Option<InferTy> {
-        assert!(self.table.enter_named_scope(&probe.kind.name())); // enter mode scope
-        assert!(self.table.enter_named_scope(&probe.scope_id.to_string())); // enter probe scope
+        self.table.enter_scope_by_id(probe.scope_id); // enter probe scope directly
         self.reported_bound_var_shadows.clear();
         self.rule_tracker.push(&format!(":{}", probe.kind.name()));
         self.err
@@ -1561,8 +1560,7 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
         self.type_param_constraints.clear();
         self.type_param_effective.clear();
 
-        self.table.exit_scope(); // exit the mode scope
-        self.table.exit_scope(); // exit the probe scope
+        self.table.pop_scope(); // exit the probe scope
         self.rule_tracker.pop();
         None
     }

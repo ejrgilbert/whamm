@@ -38,6 +38,8 @@ pub struct Probe {
     pub static_lib_calls: Vec<(WhammParams, Expr)>,
     pub init_logic: Vec<Statement>,
     pub probe_number: u32,
+    /// This probe's index among probes sharing its exact rule/mode
+    pub mode_probe_idx: usize,
     pub scope_id: usize,
     pub script_id: u8,
     pub loc: Option<Location>,
@@ -52,6 +54,7 @@ impl Probe {
     pub(crate) fn new(
         rule_str: String,
         probe_number: u32,
+        mode_probe_idx: usize,
         scope_id: usize,
         script_id: u8,
         loc: Location,
@@ -59,6 +62,7 @@ impl Probe {
         Self {
             rule: ProbeRule::from(rule_str),
             probe_number,
+            mode_probe_idx,
             scope_id,
             script_id,
             loc: Some(loc),

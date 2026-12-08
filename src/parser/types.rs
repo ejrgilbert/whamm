@@ -1654,6 +1654,7 @@ pub struct Fn {
     pub params: Vec<(Expr, DataType)>, // Expr::VarId -> DataType
     pub results: DataType,
     pub body: Block,
+    pub scope_id: usize,
 }
 impl Fn {
     pub fn print(&self, buffer: &mut Buffer) {
@@ -2421,6 +2422,7 @@ pub struct Script {
     pub fns: Vec<Fn>,                     // User-provided
     pub globals: HashMap<String, Global>, // User-provided, should be VarId
     pub global_stmts: Vec<Statement>,
+    pub scope_id: usize,
 }
 impl Script {
     pub fn new() -> Self {
@@ -2430,6 +2432,7 @@ impl Script {
             fns: vec![],
             globals: HashMap::new(),
             global_stmts: vec![],
+            scope_id: 0,
         }
     }
 
@@ -2584,6 +2587,7 @@ impl BoundFunction {
                 name: FnId { name, loc: None },
                 params,
                 results: return_ty,
+                scope_id: 0,
                 body: Block {
                     stmts: vec![],
                     results: None,

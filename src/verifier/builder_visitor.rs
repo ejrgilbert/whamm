@@ -43,7 +43,7 @@ pub struct SymbolTableBuilder<'a, 'ir> {
     pub req_args: StackReq,
 }
 impl SymbolTableBuilder<'_, '_> {
-    fn add_script(&mut self, script: &Script) {
+    fn add_script(&mut self, script: &mut Script) {
         /*check_duplicate_id is necessary to make sure we don't try to have 2 records with the same string pointing to them in the hashmap.
         In some cases, it gives a non-fatal error, but in others, it is fatal. Thats why if it finds any error, we return here ->
         just in case it is non-fatal to avoid having 2 strings w/same name in record */
@@ -79,15 +79,16 @@ impl SymbolTableBuilder<'_, '_> {
         }
 
         // enter script scope
-        self.table.enter_scope();
+        self.table.add_and_enter_new_scope();
         self.curr_script = Some(id);
 
         // set scope name and type
         self.table
             .set_curr_scope_info(script.id.to_string(), ScopeType::Script);
         self.table.set_curr_script(id);
+        script.scope_id = self.table.curr_scope_id();
     }
-    fn add_provider(&mut self, provider: &Provider) {
+    fn add_provider(&mut self, provider: &mut Provider) {
         /*check_duplicate_id is necessary to make sure we don't try to have 2 records with the same string pointing to them in the hashmap.
         In some cases, it gives a non-fatal error, but in others, it is fatal. Thats why if it finds any error, we return here ->
         just in case it is non-fatal to avoid having 2 strings w/same name in record */
@@ -126,15 +127,16 @@ impl SymbolTableBuilder<'_, '_> {
         }
 
         // enter provider scope
-        self.table.enter_scope();
+        self.table.add_and_enter_new_scope();
         self.curr_provider = Some(id);
 
         // set scope name and type
         self.table
             .set_curr_scope_info(provider.def.name.clone(), ScopeType::Provider);
+        provider.scope_id = self.table.curr_scope_id();
     }
 
-    fn add_package(&mut self, package: &Package) {
+    fn add_package(&mut self, package: &mut Package) {
         /*check_duplicate_id is necessary to make sure we don't try to have 2 records with the same string pointing to them in the hashmap.
         In some cases, it gives a non-fatal error, but in others, it is fatal. Thats why if it finds any error, we return here ->
         just in case it is non-fatal to avoid having 2 strings w/same name in record */
@@ -169,15 +171,16 @@ impl SymbolTableBuilder<'_, '_> {
         }
 
         // enter package scope
-        self.table.enter_scope();
+        self.table.add_and_enter_new_scope();
         self.curr_package = Some(id);
 
         // set scope name and type
         self.table
             .set_curr_scope_info(package.def.name.clone(), ScopeType::Package);
+        package.scope_id = self.table.curr_scope_id();
     }
 
-    fn add_event(&mut self, event: &Event) -> bool {
+    fn add_event(&mut self, event: &mut Event) -> bool {
         // check if event name collides with another record in this scope
         if self.table.lookup_in_curr_scope(&event.def.name).is_some() {
             return false;
@@ -208,12 +211,13 @@ impl SymbolTableBuilder<'_, '_> {
         }
 
         // enter event scope
-        self.table.enter_scope();
+        self.table.add_and_enter_new_scope();
         self.curr_event = Some(id);
 
         // set scope name and type
         self.table
             .set_curr_scope_info(event.def.name.clone(), ScopeType::Event);
+        event.scope_id = self.table.curr_scope_id();
         true
     }
 
@@ -236,7 +240,7 @@ impl SymbolTableBuilder<'_, '_> {
             }
 
             // enter the NEW mode scope
-            self.table.enter_scope();
+            self.table.add_and_enter_new_scope();
             self.table
                 .set_curr_scope_info(probe.kind.name(), ScopeType::Mode);
         } else {
@@ -245,7 +249,7 @@ impl SymbolTableBuilder<'_, '_> {
         }
 
         // NOTE: Had to duplicate this with a slight difference due to Rust mutable reference rules...
-        let probe_scope_id = if let Some(rec_id) = self.table.lookup(&probe.kind.name()) {
+        let mode_probe_idx = if let Some(rec_id) = self.table.lookup(&probe.kind.name()) {
             self.curr_mode = Some(rec_id);
             // This probe mode already exists for the event! Directly edit this one
             let Some(Record::Mode { probes }) = self.table.get_record_mut(rec_id) else {
@@ -257,8 +261,8 @@ impl SymbolTableBuilder<'_, '_> {
         } else {
             unreachable!("{UNEXPECTED_ERR_MSG} Should be able to find the probe kind in the symbol table (already visited that scope)!");
         };
-        probe.scope_id = probe_scope_id;
-        let probe_name = probe_scope_id.to_string();
+        probe.mode_probe_idx = mode_probe_idx;
+        let probe_name = mode_probe_idx.to_string();
 
         // Add probe record
         let probe_rec = Record::Probe {
@@ -286,6 +290,8 @@ impl SymbolTableBuilder<'_, '_> {
 
         // set scope name and type
         self.table.set_curr_scope_info(probe_name, ScopeType::Probe);
+
+        probe.scope_id = self.table.curr_scope_id();
     }
 
     fn add_user_lib(&mut self, lib_name: &String, loc: &Option<Location>) {
@@ -432,12 +438,13 @@ impl SymbolTableBuilder<'_, '_> {
         self.add_fn_id_to_curr_rec(id);
 
         // enter fn scope
-        self.table.enter_scope();
+        self.table.add_and_enter_new_scope();
         self.curr_fn = Some(id);
 
         // set scope name and type
         self.table
             .set_curr_scope_info(f.name.name.clone(), ScopeType::Fn);
+        f.scope_id = self.table.curr_scope_id();
 
         // visit parameters
         f.params

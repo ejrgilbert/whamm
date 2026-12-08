@@ -1,7 +1,7 @@
 use crate::common::error::{ErrorGen, WhammError};
 use crate::common::instr::whamm_inserted_name;
 use crate::emitter::rewriting::rules::{
-    get_loc_info_for_active_probes, get_ty_info_for_instr, LocInfo, MatchState, ProbeRule, StackVal,
+    get_loc_info_for_active_probes, get_ty_info_for_instr, LocInfo, MatchState, StackVal,
 };
 use crate::lang_features::libraries::core::maps::map_adapter::MapLibAdapter;
 use std::collections::HashMap;
@@ -22,9 +22,8 @@ use crate::lang_features::libraries::core::io::io_adapter::IOAdapter;
 use crate::lang_features::libraries::core::utils::utils_adapter::UtilsAdapter;
 use crate::lang_features::libraries::registry::WasmRegistry;
 use crate::lang_features::report_vars::ReportVars;
-use crate::parser;
 use crate::parser::provider_handler::ModeKind;
-use crate::parser::types::{Block, DataType, Definition, Expr, NumLit, RulePart, Statement, Value};
+use crate::parser::types::{Block, DataType, Definition, Expr, NumLit, Statement, Value};
 use crate::verifier::types::{FoldClass, Record, SymbolTable, ValueLiveness, VarAddr};
 use itertools::Itertools;
 use log::warn;
@@ -175,27 +174,6 @@ impl<'a, 'ir> VisitingEmitter<'a, 'ir> {
     }
     pub fn finish_instr(&mut self) {
         self.app_iter.finish_instr();
-    }
-
-    pub(crate) fn enter_scope_via_rule(
-        &mut self,
-        script_id: &str,
-        probe_rule: &ProbeRule,
-        scope_id: usize,
-    ) -> bool {
-        self.table.enter_scope_via_rule(
-            script_id,
-            &parser::types::ProbeRule {
-                provider: probe_rule.provider.clone(),
-                package: probe_rule.package.clone(),
-                event: probe_rule.event.clone(),
-                mode: Some(RulePart::new(
-                    probe_rule.mode.as_ref().unwrap().name(),
-                    None,
-                )),
-            },
-            scope_id,
-        )
     }
 
     pub(crate) fn reset_table(&mut self) {
@@ -1294,18 +1272,8 @@ impl<'a, 'ir> VisitingEmitter<'a, 'ir> {
                     .get_mut(&ModeKind::Null)
                     .unwrap();
 
-                // enter mode scope
                 let probe = report_probes.first().unwrap();
-                assert!(
-                    self.enter_scope_via_rule(
-                        &probe.script_id.to_string(),
-                        &(&probe.rule).into(),
-                        probe.scope_id
-                    ),
-                    "Failed to enter scope"
-                );
-                self.table
-                    .enter_named_scope(&probe.probe_number.to_string()); // enter probe scope
+                self.table.enter_scope_by_id(probe.scope_id);
 
                 Some(report_probes)
             } else {
