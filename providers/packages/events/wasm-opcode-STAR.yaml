@@ -615,6 +615,23 @@ resolved_fid_static: &resolved_fid_static
   lifetime: static
   derived_from: null
 
+# ========================
+# ==== Branching Vars ====
+# ========================
+
+taken_dyn: &taken_dyn
+  name: taken
+  type: bool
+  docs: Whether the branch was taken.
+  lifetime: dynamic
+  derived_from: arg0 != 0
+taken_always: &taken_always
+  name: taken
+  type: bool
+  docs: Whether the branch was taken.
+  lifetime: static
+  derived_from: true
+
 # ============================
 # ==== *struct* Constants ====
 # ============================
@@ -794,6 +811,7 @@ if: &if
       docs: The byte(s) that identify this opcode in the Wasm binary format.
       lifetime: static
       derived_from: 0x0004
+    - *taken_dyn
     - *category_id_control
     - *category_name_control
     - *arg0_u32
@@ -902,6 +920,7 @@ br: &br
       docs: The byte(s) that identify this opcode in the Wasm binary format.
       lifetime: static
       derived_from: 0x000C
+    - *taken_always
     - *category_id_control
     - *category_name_control
     - *imm0_u32
@@ -923,6 +942,7 @@ br_if: &br_if
       docs: The byte(s) that identify this opcode in the Wasm binary format.
       lifetime: static
       derived_from: 0x000D
+    - *taken_dyn
     - *category_id_control
     - *category_name_control
     - *arg0_u32

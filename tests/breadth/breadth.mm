@@ -329,9 +329,10 @@ wasm:opcode:if:before {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
 }
 
 wasm:opcode:if:after {
@@ -344,9 +345,10 @@ wasm:opcode:if:after {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
 }
 
 wasm:opcode:if:alt {
@@ -359,9 +361,10 @@ wasm:opcode:if:alt {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
     drop_args();
     alt_call_by_id(0 as i32);
     alt_call_by_name("");
@@ -377,9 +380,10 @@ wasm:opcode:if:entry {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
 }
 
 wasm:opcode:if:exit {
@@ -392,9 +396,10 @@ wasm:opcode:if:exit {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
 }
 
 wasm:opcode:else:before {
@@ -680,9 +685,10 @@ wasm:opcode:br:before {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = imm0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = imm0;
 }
 
 wasm:opcode:br:after {
@@ -695,9 +701,10 @@ wasm:opcode:br:after {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = imm0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = imm0;
 }
 
 wasm:opcode:br:alt {
@@ -710,9 +717,10 @@ wasm:opcode:br:alt {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = imm0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = imm0;
     drop_args();
     alt_call_by_id(0 as i32);
     alt_call_by_name("");
@@ -728,9 +736,10 @@ wasm:opcode:br:at_target {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = imm0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = imm0;
 }
 
 wasm:opcode:br_if:before {
@@ -743,10 +752,11 @@ wasm:opcode:br_if:before {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
-    var v12: u32 = imm0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
+    var v13: u32 = imm0;
 }
 
 wasm:opcode:br_if:after {
@@ -759,10 +769,11 @@ wasm:opcode:br_if:after {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
-    var v12: u32 = imm0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
+    var v13: u32 = imm0;
 }
 
 wasm:opcode:br_if:alt {
@@ -775,10 +786,11 @@ wasm:opcode:br_if:alt {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
-    var v12: u32 = imm0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
+    var v13: u32 = imm0;
     drop_args();
     alt_call_by_id(0 as i32);
     alt_call_by_name("");
@@ -794,10 +806,11 @@ wasm:opcode:br_if:at_target {
     var v6: i32 = local0;
     var v7: str = opname;
     var v8: u16 = bytecode;
-    var v9: u32 = category_id;
-    var v10: str = category_name;
-    var v11: u32 = arg0;
-    var v12: u32 = imm0;
+    var v9: bool = taken;
+    var v10: u32 = category_id;
+    var v11: str = category_name;
+    var v12: u32 = arg0;
+    var v13: u32 = imm0;
 }
 
 wasm:opcode:br_table:before {
