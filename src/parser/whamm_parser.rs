@@ -1219,7 +1219,16 @@ fn handle_fn_call(pair: Pair<Rule>, line_idx: &LineIndex) -> Result<Expr, Vec<Wh
     // This has to be duplicated due to the Expression/Statement masking as the function return type
     let mut pairs = pair.into_inner();
 
-    let fn_rule = pairs.next().unwrap();
+    // An optional annotation (`@static` / `@init`) may prefix a bare call.
+    let mut fn_rule = pairs.next().unwrap();
+    let annotation = if matches!(fn_rule.as_rule(), Rule::annotation) {
+        let annotation = handle_annotation(fn_rule, line_idx)?;
+        fn_rule = pairs.next().unwrap();
+        Some(annotation)
+    } else {
+        None
+    };
+
     let fn_target_line_col = line_idx.linecol(fn_rule.as_span());
     let fn_target = handle_id(fn_rule, line_idx, Definition::User);
 
@@ -1250,18 +1259,22 @@ fn handle_fn_call(pair: Pair<Rule>, line_idx: &LineIndex) -> Result<Expr, Vec<Wh
         None
     };
 
+    let kind = CallKind::Pending {
+        obj_receiver: None,
+        annotation,
+    };
     if let Some(last_arg_loc) = last_arg_loc {
         Ok(Expr::Call {
             fn_target: Box::new(fn_target),
             args,
-            kind: CallKind::pending(),
+            kind,
             loc: Some(Location::from(&fn_target_line_col, &last_arg_loc, None)),
         })
     } else {
         Ok(Expr::Call {
             fn_target: Box::new(fn_target),
             args,
-            kind: CallKind::pending(),
+            kind,
             loc: Some(Location {
                 line_col: fn_target_line_col.clone(),
                 path: None,

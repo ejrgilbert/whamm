@@ -136,6 +136,9 @@ wasm::call:alt /
 ];
 
 const TYPE_ERROR_SCRIPTS: &[&str] = &[
+    "wasm:opcode:drop:before {
+        report var b: bool = @static strcmp((0, 1), \"record\");
+    }",
     // `frame` variables are not allowed in whamm `fn` bodies (no persistent frame)
     "fn helper() -> i32 {
         frame var y: i32;

@@ -1071,6 +1071,7 @@ impl<'a> TypeChecker<'a> {
                     _ => (None, None),
                 };
                 let call_loc = loc.clone().map(|l| l.line_col);
+                let annotation_is_static = annotation.as_ref().is_some_and(|a| a.is_static());
 
                 if annotation.as_ref().is_some_and(|a| a.is_init()) && !self.in_stmt_expr {
                     self.err.type_check_error(
@@ -1251,6 +1252,18 @@ impl<'a> TypeChecker<'a> {
                         panic!("Got unexpected record type: {:?}", other)
                     }
                 };
+
+                if matches!(kind, CallKind::Global { .. })
+                    && annotation_is_static
+                    && *def != CompilerStatic
+                {
+                    self.err.type_check_error(
+                        format!(
+                            "`@static` requires a statically-definable function; `{fn_name}` cannot be evaluated at compile time"
+                        ),
+                        &loc.clone().map(|l| l.line_col),
+                    );
+                }
 
                 if matches!(kind, CallKind::Global { .. })
                     && self.in_script_global
