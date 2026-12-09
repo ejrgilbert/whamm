@@ -138,7 +138,7 @@ ret = { "return" ~ expr ? }
 
 // calls
 arg = { tuple | expr | val | ternary } // todo -- tuple and val are redundant
-fn_call = { ID ~ "(" ~ ( arg )? ~ ( "," ~ arg )* ~ ")" }
+fn_call = { annotation? ~ ID ~ "(" ~ ( arg )? ~ ( "," ~ arg )* ~ ")" }
 
 // unop
 incrementor = { (get_map | ID) ~ "++"}

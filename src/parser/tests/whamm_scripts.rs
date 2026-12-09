@@ -27,6 +27,16 @@ wasm:opcode:call(arg0: i32):before {
     }
 }
     "#,
+    // `@static` on a bare intrinsic call (no receiver)
+    r#"
+use lib;
+
+var mid: u32 = @static memid(lib);
+@static memid(lib);
+wasm:opcode:call(arg0: i32):before {
+    report var x: u32 = @static memid(lib);
+}
+    "#,
     // <4 parts
     r#"
 wasm:func:entry {}
