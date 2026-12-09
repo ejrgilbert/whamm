@@ -3,7 +3,7 @@ use crate::common::error::ErrorGen;
 use crate::common::rule_tracker::RuleTracker;
 use crate::emitter::rewriting::rules::APP_BYTES_VAR_NAME;
 use crate::generator::analysis_visitor::AnalysisVisitor;
-use crate::generator::ast::{Probe, Script, StackReq, WhammParam, WhammParams};
+use crate::generator::ast::{Probe, ScopeDecls, Script, StackReq, WhammParam, WhammParams};
 use crate::lang_features::report_vars::{BytecodeLoc, LocationData, Metadata as ReportMetadata};
 use crate::parser::provider_handler::{
     BoundVar, Event, ModeKind, Package, Probe as ParserProbe, Provider,
@@ -960,18 +960,13 @@ fn get_def(name: &str, table: &SymbolTable) -> (Definition, DataType, Option<Loc
 }
 
 impl MetadataCollector<'_> {
-    // flatten a container's declarations into the (flat) generator script, then
-    // collect its probes and nested groups
     fn flatten_container(&mut self, container: &Group) {
-        self.curr_script.fns.extend(container.fns.iter().cloned());
-        for (name, global) in container.globals.iter() {
-            self.curr_script
-                .globals
-                .insert(name.clone(), global.clone());
-        }
-        self.curr_script
-            .global_stmts
-            .extend(container.global_stmts.iter().cloned());
+        self.curr_script.scopes.push(ScopeDecls {
+            scope_id: container.scope_id,
+            fns: container.fns.clone(),
+            globals: container.globals.clone(),
+            global_stmts: container.global_stmts.clone(),
+        });
 
         self.visiting = Visiting::Global;
         self.visit_stmts(&container.global_stmts);

@@ -70,6 +70,14 @@ fn instrument_frame_vars() -> Result<()> {
 }
 
 #[test]
+fn instrument_with_lexical_scope_scripts() -> Result<()> {
+    setup_logger();
+    let processed_scripts = setup_tests("core_suite/lexical_scope");
+    assert!(!processed_scripts.is_empty());
+    run_core_suite("lexical_scope", processed_scripts, true, true)
+}
+
+#[test]
 fn instrument_no_matches() {
     setup_logger();
     let original_wat_path = "tests/apps/core_suite/handwritten/no_matched_events.wat";
