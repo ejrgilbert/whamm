@@ -785,6 +785,7 @@ fn rename_vars_in_stmt(stmt: &mut Statement, renames: &HashMap<String, String>) 
                 rename_vars_in_expr(init_expr, renames);
             }
         }
+        Statement::Scope { block, .. } => rename_vars_in_block(block, renames),
         Statement::LibImport { .. } => {}
     }
 }

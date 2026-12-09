@@ -5,8 +5,8 @@ use crate::parser::generic_constraint::GenericConstraint;
 use crate::parser::provider_handler::{Event, Package, Probe, Provider};
 use crate::parser::types::Definition::{CompilerDynamic, CompilerStatic};
 use crate::parser::types::{
-    BinOp, Block, CallKind, DataType, Definition, Expr, Fn, Location, NumLit, Script, Statement,
-    UnOp, Value, Whamm, WhammVisitorMut,
+    BinOp, Block, CallKind, DataType, Definition, Expr, Fn, Group, Location, NumLit, Script,
+    Statement, UnOp, Value, Whamm, WhammVisitorMut,
 };
 use crate::verifier::builder_visitor::SymbolTableBuilder;
 use crate::verifier::types::{FoldClass, Record, SymbolTable, ValueLiveness};
@@ -60,7 +60,33 @@ pub fn check_duplicate_id(
     table: &SymbolTable,
     err: &mut ErrorGen,
 ) -> bool {
-    if let Some(rec_id) = table.lookup(name) {
+    check_duplicate_id_impl(name, loc, definition, table, err, false)
+}
+
+pub fn check_duplicate_id_in_curr_scope(
+    name: &str,
+    loc: &Option<Location>,
+    definition: &Definition,
+    table: &SymbolTable,
+    err: &mut ErrorGen,
+) -> bool {
+    check_duplicate_id_impl(name, loc, definition, table, err, true)
+}
+
+fn check_duplicate_id_impl(
+    name: &str,
+    loc: &Option<Location>,
+    definition: &Definition,
+    table: &SymbolTable,
+    err: &mut ErrorGen,
+    curr_scope_only: bool,
+) -> bool {
+    let existing = if curr_scope_only {
+        table.lookup_in_curr_scope(name)
+    } else {
+        table.lookup(name)
+    };
+    if let Some(rec_id) = existing {
         let Some(old_rec) = table.get_record(rec_id) else {
             unreachable!("Could not find record with id: {rec_id}");
         };
@@ -219,7 +245,7 @@ impl<'a> TypeChecker<'a> {
             }
             // fall through to add the local below (coexists with the bound variable)
         } else {
-            if check_duplicate_id(&name, loc, &definition, self.table, self.err) {
+            if check_duplicate_id_in_curr_scope(&name, loc, &definition, self.table, self.err) {
                 return;
             }
         }
@@ -1488,6 +1514,12 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
     }
     fn visit_script(&mut self, script: &mut Script) -> Option<InferTy> {
         self.table.enter_named_scope(&script.id.to_string());
+        if !script.has_probes() {
+            self.err.type_check_error(
+                "a script must contain at least one probe".to_string(),
+                &None,
+            );
+        }
         self.in_script_global = true;
         script.global_stmts.iter_mut().for_each(|stmt| {
             self.visit_stmt_global(stmt);
@@ -1503,7 +1535,38 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
             self.visit_provider(provider);
         });
 
+        for group in script.groups.iter_mut() {
+            self.visit_group(group);
+        }
+
         self.table.exit_scope();
+        None
+    }
+
+    fn visit_group(&mut self, group: &mut Group) -> Option<InferTy> {
+        self.table.enter_scope_by_id(group.scope_id);
+
+        self.in_script_global = true;
+        group.global_stmts.iter_mut().for_each(|stmt| {
+            self.visit_stmt_global(stmt);
+        });
+        self.in_script_global = false;
+
+        self.in_function = true;
+        group.fns.iter_mut().for_each(|function| {
+            self.visit_fn(function);
+        });
+        self.in_function = false;
+
+        group.providers.iter_mut().for_each(|(_, provider)| {
+            self.visit_provider(provider);
+        });
+
+        for nested in group.groups.iter_mut() {
+            self.visit_group(nested);
+        }
+
+        self.table.pop_scope();
         None
     }
 
@@ -1905,6 +1968,16 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                     }
                 }
                 None
+            }
+            Statement::Scope {
+                block, scope_id, ..
+            } => {
+                // Type-check the block body within its own lexical scope so that
+                // locals declared inside are bounded to it.
+                self.table.enter_scope_by_id(*scope_id);
+                let ret = self.visit_block(block);
+                self.table.pop_scope();
+                ret
             }
             _ => {
                 self.err.add_internal_error(

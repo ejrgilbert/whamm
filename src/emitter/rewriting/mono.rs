@@ -143,6 +143,7 @@ fn subst_stmt(stmt: &mut Statement, binding: &HashMap<String, DataType>) {
             subst_block(conseq, binding);
             subst_block(alt, binding);
         }
+        Statement::Scope { block, .. } => subst_block(block, binding),
         Statement::LibImport { .. } => {}
     }
 }

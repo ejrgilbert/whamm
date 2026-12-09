@@ -474,10 +474,13 @@ impl SymbolTable {
                 Some(p_id) => self.scopes.get(p_id),
             };
             while rec_id.is_none() && next_parent.is_some() {
-                if !context.is_empty() {
-                    context += ":";
+                // Group scopes contribute nothing to the context.
+                if next_parent.unwrap().ty != ScopeType::Group {
+                    if !context.is_empty() {
+                        context += ":";
+                    }
+                    context += next_parent.unwrap().name.as_str();
                 }
-                context += next_parent.unwrap().name.as_str();
 
                 curr_scope = next_parent.unwrap();
                 next_parent = match curr_scope.parent {
@@ -567,6 +570,7 @@ pub enum ScopeType {
     Mode,
     Probe,
     Fn,
+    Group,
     Null,
 }
 impl Display for ScopeType {
@@ -595,6 +599,9 @@ impl Display for ScopeType {
             }
             ScopeType::Fn => {
                 write!(f, "Fn")
+            }
+            ScopeType::Group => {
+                write!(f, "Group")
             }
             ScopeType::Null => {
                 write!(f, "Null")

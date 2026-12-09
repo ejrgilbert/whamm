@@ -440,6 +440,41 @@ wasm:opcode:br:before {
     "wasm:opcode:call:before {}",
     "wasm:opcode:call:after {}",
     "wasm:opcode:call:alt {}",
+    // lexical `{ }` groups: shared declarations + the probes that use them
+    r#"
+    {
+        frame var start: i32;
+        wasm:func:entry { start = 0; }
+        wasm:func:exit  { start = start + 1; }
+    }
+    "#,
+    // a script whose only probe lives inside a group (no top-level probe)
+    r#"
+    {
+        wasm:func:entry {}
+    }
+    "#,
+    // nested groups
+    r#"
+    {
+        frame var a: i32;
+        {
+            frame var b: i32;
+            wasm:func:entry { a = b; }
+        }
+    }
+    "#,
+    // in-probe bare block opens a nested scope
+    r#"
+    wasm:func:entry {
+        var a: i32;
+        a = 1;
+        {
+            var b: i32;
+            b = a;
+        }
+    }
+    "#,
 ];
 
 const INVALID_SCRIPTS: &[&str] = &[

@@ -452,6 +452,17 @@ fn emit_stmt_inner<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
             ctx.in_map_op = false;
             res
         }
+        Statement::Scope {
+            block, scope_id, ..
+        } => {
+            ctx.table.enter_scope_by_id(*scope_id);
+            let mut res = true;
+            for s in block.stmts.iter() {
+                res &= emit_stmt_inner(s, strategy, injector, ctx);
+            }
+            ctx.table.pop_scope();
+            res
+        }
     }
 }
 

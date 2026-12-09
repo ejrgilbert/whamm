@@ -2,7 +2,7 @@ use crate::emitter::module_emitter::ModuleEmitter;
 use crate::lang_features::report_vars::{BytecodeLoc, LocationData};
 use crate::parser::provider_handler::{BoundFunc, Event, ModeKind, Package, Probe, Provider};
 use crate::parser::types::{
-    Block, BoundFunction, DataType, Definition, Expr, Fn, FnId, Global, Location, Script,
+    Block, BoundFunction, DataType, Definition, Expr, Fn, FnId, Global, Group, Location, Script,
     Statement, Value, Whamm, WhammVisitorMut,
 };
 use crate::verifier::types::Record;
@@ -141,6 +141,25 @@ pub trait GeneratingVisitor: WhammVisitorMut<bool> {
         is_success
     }
 
+    fn visit_container_body(&mut self, container: &mut Group) -> bool {
+        let mut is_success = true;
+        container.fns.iter_mut().for_each(|f| {
+            is_success &= self.visit_fn(f);
+        });
+        is_success &= self.visit_globals(&container.globals);
+        is_success &= self.visit_global_stmts(&mut container.global_stmts);
+        container
+            .providers
+            .iter_mut()
+            .for_each(|(_name, provider)| {
+                is_success &= self.visit_provider(provider);
+            });
+        for nested in container.groups.iter_mut() {
+            is_success &= self.visit_group(nested);
+        }
+        is_success
+    }
+
     fn visit_before_probes(&mut self, event: &mut Event) -> bool {
         let mut is_success = true;
         if let Some(probes) = event.probes.get_mut(&ModeKind::Before) {
@@ -209,24 +228,16 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
         });
         self.enter_scope_by_id(script.scope_id);
         self.append_context_name(format!(":script{}", script.id));
-        let mut is_success = true;
-
-        // visit fns
-        script.fns.iter_mut().for_each(|f| {
-            is_success &= self.visit_fn(f);
-        });
-        // inject globals
-        is_success &= self.visit_globals(&script.globals);
-        // visit global statements
-        is_success &= self.visit_global_stmts(&mut script.global_stmts);
-        // visit providers
-        script.providers.iter_mut().for_each(|(_name, provider)| {
-            is_success &= self.visit_provider(provider);
-        });
-
+        let is_success = self.visit_container_body(script);
         self.pop_scope();
-        // Remove from `context_name`
         self.remove_last_context();
+        is_success
+    }
+
+    fn visit_group(&mut self, group: &mut Group) -> bool {
+        self.enter_scope_by_id(group.scope_id);
+        let is_success = self.visit_container_body(group);
+        self.pop_scope();
         is_success
     }
 
@@ -407,6 +418,7 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
 
                 is_success
             }
+            Statement::Scope { block, .. } => self.visit_block(block),
             _ => {
                 self.add_internal_error(&format!("Should already be handled: {stmt:?}"), &None);
                 false

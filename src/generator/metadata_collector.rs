@@ -9,7 +9,7 @@ use crate::parser::provider_handler::{
     BoundVar, Event, ModeKind, Package, Probe as ParserProbe, Provider,
 };
 use crate::parser::types::{
-    Annotation, BinOp, Block, CallKind, DataType, Definition, Expr, Location,
+    Annotation, BinOp, Block, CallKind, DataType, Definition, Expr, Group, Location,
     Script as ParserScript, Statement, Value, Whamm, WhammVisitor,
 };
 use crate::verifier::types::{FoldClass, Record, SymbolTable};
@@ -723,6 +723,24 @@ impl<'a> MetadataCollector<'a> {
                 val: self.visit_expr_inner(val),
                 loc: loc.clone(),
             }),
+            Statement::Scope {
+                block,
+                scope_id,
+                loc,
+            } => {
+                self.table.enter_scope_by_id(*scope_id);
+                let stmts = self.visit_stmts(&block.stmts);
+                self.table.pop_scope();
+                Some(Statement::Scope {
+                    block: Block {
+                        stmts,
+                        results: block.results.clone(),
+                        loc: block.loc.clone(),
+                    },
+                    scope_id: *scope_id,
+                    loc: loc.clone(),
+                })
+            }
             _ => Some(stmt.clone()),
         }
     }
@@ -747,12 +765,6 @@ impl WhammVisitor<()> for MetadataCollector<'_> {
         whamm.scripts.iter().for_each(|script| {
             self.curr_script = Script::default();
             self.visit_script(script);
-
-            // copy over state from original script
-            self.curr_script.id = script.id;
-            self.curr_script.fns = script.fns.to_owned();
-            self.curr_script.globals = script.globals.to_owned();
-            self.curr_script.global_stmts = script.global_stmts.to_owned();
             self.ast.push(self.curr_script.clone());
 
             self.script_num += 1;
@@ -761,16 +773,15 @@ impl WhammVisitor<()> for MetadataCollector<'_> {
 
     fn visit_script(&mut self, script: &ParserScript) {
         self.table.enter_named_scope(&script.id.to_string());
-
-        self.visiting = Visiting::Global;
-        self.visit_stmts(&script.global_stmts);
-        self.visiting = Visiting::None;
-
-        // visit providers
-        script.providers.iter().for_each(|(_name, provider)| {
-            self.visit_provider(provider);
-        });
+        self.curr_script.id = script.id;
+        self.flatten_container(script);
         self.table.exit_scope();
+    }
+
+    fn visit_group(&mut self, group: &Group) {
+        self.table.enter_scope_by_id(group.scope_id);
+        self.flatten_container(group);
+        self.table.pop_scope();
     }
 
     fn visit_provider(&mut self, provider: &Provider) {
@@ -949,6 +960,31 @@ fn get_def(name: &str, table: &SymbolTable) -> (Definition, DataType, Option<Loc
 }
 
 impl MetadataCollector<'_> {
+    // flatten a container's declarations into the (flat) generator script, then
+    // collect its probes and nested groups
+    fn flatten_container(&mut self, container: &Group) {
+        self.curr_script.fns.extend(container.fns.iter().cloned());
+        for (name, global) in container.globals.iter() {
+            self.curr_script
+                .globals
+                .insert(name.clone(), global.clone());
+        }
+        self.curr_script
+            .global_stmts
+            .extend(container.global_stmts.iter().cloned());
+
+        self.visiting = Visiting::Global;
+        self.visit_stmts(&container.global_stmts);
+        self.visiting = Visiting::None;
+
+        container.providers.iter().for_each(|(_name, provider)| {
+            self.visit_provider(provider);
+        });
+        for nested in container.groups.iter() {
+            self.visit_group(nested);
+        }
+    }
+
     /// Record a plain user var's declaration as (optimistically) foldable. The
     /// initializer, if present, is its first definition.
     fn classify_var_decl(&mut self, name: &str, has_init: bool) {

@@ -8,11 +8,11 @@ use crate::parser::types::{
 };
 use crate::verifier::builder_visitor::parser_types::Location;
 use crate::verifier::types::{FoldClass, Record, ScopeType, SymbolTable, ValueLiveness};
-use crate::verifier::verifier::check_duplicate_id;
+use crate::verifier::verifier::{check_duplicate_id, check_duplicate_id_in_curr_scope};
 use itertools::Itertools;
 use parser_types::{
-    traverse_block_mut, traverse_expr_mut, Block, DataType, Expr, Fn, Script, Statement, Value,
-    Whamm,
+    traverse_block_mut, traverse_expr_mut, Block, DataType, Expr, Fn, Group, Script, Statement,
+    Value, Whamm,
 };
 use std::collections::{HashMap, HashSet};
 use wirm::ir::id::FunctionID;
@@ -89,16 +89,12 @@ impl SymbolTableBuilder<'_, '_> {
         script.scope_id = self.table.curr_scope_id();
     }
     fn add_provider(&mut self, provider: &mut Provider) {
-        /*check_duplicate_id is necessary to make sure we don't try to have 2 records with the same string pointing to them in the hashmap.
-        In some cases, it gives a non-fatal error, but in others, it is fatal. Thats why if it finds any error, we return here ->
-        just in case it is non-fatal to avoid having 2 strings w/same name in record */
-        if check_duplicate_id(
-            &provider.def.name,
-            &None,
-            &Definition::CompilerStatic,
-            &self.table,
-            self.err,
-        ) {
+        // Avoid two records with the same string key in this scope's record map.
+        if self
+            .table
+            .lookup_in_curr_scope(&provider.def.name)
+            .is_some()
+        {
             return;
         }
 
@@ -137,16 +133,8 @@ impl SymbolTableBuilder<'_, '_> {
     }
 
     fn add_package(&mut self, package: &mut Package) {
-        /*check_duplicate_id is necessary to make sure we don't try to have 2 records with the same string pointing to them in the hashmap.
-        In some cases, it gives a non-fatal error, but in others, it is fatal. Thats why if it finds any error, we return here ->
-        just in case it is non-fatal to avoid having 2 strings w/same name in record */
-        if check_duplicate_id(
-            &package.def.name,
-            &None,
-            &Definition::CompilerStatic,
-            &self.table,
-            self.err,
-        ) {
+        // Avoid two records with the same string key in this scope's record map.
+        if self.table.lookup_in_curr_scope(&package.def.name).is_some() {
             return;
         }
 
@@ -534,10 +522,10 @@ impl SymbolTableBuilder<'_, '_> {
         // If bound var/user var shadow each other
         let is_bound_var_shadow =
             self.table.existing_var_is_comp(&name) == Some(!definition.is_comp_defined());
-        // Only check_duplicate_id if !is_bound_var_shadow since we error at more-specific site now (see verifier.rs)
         if !is_bound_var_shadow
-            && check_duplicate_id(&name, &loc, &definition, &self.table, self.err)
+            && check_duplicate_id_in_curr_scope(&name, &loc, &definition, &self.table, self.err)
         {
+            // only bad if dupe in CURRENT scope, not shadowing parent
             return;
         }
         // Add global to scope
@@ -731,6 +719,43 @@ impl SymbolTableBuilder<'_, '_> {
         };
         type_utils.insert(for_type.clone(), lib_id);
     }
+
+    fn visit_container_body(&mut self, container: &mut Group) {
+        container.fns.iter_mut().for_each(|f| self.visit_fn(f));
+
+        container.global_stmts.iter_mut().for_each(|stmt| {
+            if let Statement::VarDecl {
+                ty,
+                name,
+                modifiers,
+                ..
+            } = stmt
+            {
+                // `frame` vars function locals, not module globals
+                if !modifiers.is_frame {
+                    container.globals.insert(
+                        name.clone(),
+                        Global {
+                            def: Definition::User,
+                            report: modifiers.is_report,
+                            ty: ty.clone(),
+                            value: None,
+                        },
+                    );
+                }
+            }
+            self.visit_stmt(stmt)
+        });
+
+        container
+            .providers
+            .iter_mut()
+            .for_each(|(_name, provider)| self.visit_provider(provider));
+
+        for nested in container.groups.iter_mut() {
+            self.visit_group(nested);
+        }
+    }
 }
 
 impl WhammVisitorMut<()> for SymbolTableBuilder<'_, '_> {
@@ -781,42 +806,28 @@ impl WhammVisitorMut<()> for SymbolTableBuilder<'_, '_> {
     }
 
     fn visit_script(&mut self, script: &mut Script) {
+        // A script is just the root group (`add_script` opens the script scope).
         self.add_script(script);
-
-        script.fns.iter_mut().for_each(|f| self.visit_fn(f));
-        script.global_stmts.iter_mut().for_each(|stmt| {
-            if let Statement::VarDecl {
-                ty,
-                name,
-                modifiers,
-                ..
-            } = stmt
-            {
-                // `frame` vars are materialized as per-function Wasm locals at emit time,
-                // not as module globals
-                if !modifiers.is_frame {
-                    // Add global variable to script globals (triggers the init_generator to emit them!)
-                    script.globals.insert(
-                        name.clone(),
-                        Global {
-                            def: Definition::User,
-                            report: modifiers.is_report,
-                            ty: ty.clone(),
-                            value: None,
-                        },
-                    );
-                }
-            }
-            self.visit_stmt(stmt)
-        });
-
-        script
-            .providers
-            .iter_mut()
-            .for_each(|(_name, provider)| self.visit_provider(provider));
-
+        self.visit_container_body(script);
         self.table.exit_scope();
         self.curr_script = None;
+    }
+
+    fn visit_group(&mut self, group: &mut Group) {
+        self.table.add_and_enter_new_scope();
+        // scope id doubles as a guaranteed-unique sibling name
+        let name = format!("group{}", self.table.curr_scope_id());
+        self.table.set_curr_scope_info(name, ScopeType::Group);
+        group.scope_id = self.table.curr_scope_id();
+
+        // group globals/fns ride the enclosing script record (emit-side bookkeeping)
+        if let Some(script_rec) = self.curr_script {
+            self.table.curr_rec = script_rec;
+        }
+
+        self.visit_container_body(group);
+
+        self.table.exit_scope();
     }
 
     fn visit_provider(&mut self, provider: &mut Provider) {
@@ -1046,6 +1057,17 @@ impl WhammVisitorMut<()> for SymbolTableBuilder<'_, '_> {
                     if let Some(init_expr) = init {
                         self.visit_expr(init_expr);
                     }
+                }
+                Statement::Scope {
+                    block, scope_id, ..
+                } => {
+                    // A bare `{ }` block opens a nested lexical scope
+                    self.table.add_and_enter_new_scope();
+                    let name = format!("block{}", self.table.curr_scope_id());
+                    self.table.set_curr_scope_info(name, ScopeType::Group);
+                    *scope_id = self.table.curr_scope_id();
+                    self.visit_block(block);
+                    self.table.exit_scope();
                 }
                 _ => self.err.add_internal_error(
                     &format!("Should already be handled: {stmt:?}"),

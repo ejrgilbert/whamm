@@ -92,6 +92,7 @@ fn stmt_reads_var(stmt: &Statement, name: &str) -> bool {
                 || alt.stmts.iter().any(|s| stmt_reads_var(s, name))
         }
         Statement::VarDecl { init, .. } => init.as_ref().is_some_and(|e| expr_reads_var(e, name)),
+        Statement::Scope { block, .. } => block.stmts.iter().any(|s| stmt_reads_var(s, name)),
         Statement::LibImport { .. } => false,
     }
 }

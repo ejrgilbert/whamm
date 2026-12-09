@@ -612,6 +612,121 @@ pub fn test_type_errors() {
 }
 
 #[test]
+pub fn test_lexical_scopes_valid() {
+    setup_logger();
+    for script in &[
+        // (a) a group's `frame` var is visible to the probes inside it (timing pattern)
+        r#"
+        {
+            frame var start: i32;
+            wasm:func:entry { start = 0; }
+            wasm:func:exit  { start = start + 1; }
+        }
+        "#,
+        // (b) in-probe block scoping: a block local may read an enclosing local
+        r#"
+        wasm:func:entry {
+            var a: i32;
+            a = 1;
+            {
+                var b: i32;
+                b = a;
+            }
+        }
+        "#,
+        // (c) shadowing allowed across nested scopes: a block local shadows an outer local
+        r#"
+        wasm:func:entry {
+            var a: i32;
+            a = 1;
+            {
+                var a: i32;
+                a = 2;
+            }
+        }
+        "#,
+        // (e) a script whose only probes live in a group still verifies
+        r#"
+        {
+            wasm:func:entry {}
+        }
+        "#,
+        // nested groups: an inner probe sees both the inner and outer group vars
+        r#"
+        {
+            frame var a: i32;
+            {
+                frame var b: i32;
+                wasm:func:entry { a = a + b; }
+            }
+        }
+        "#,
+        // sibling groups may reuse the same frame-var name without colliding
+        r#"
+        {
+            frame var start: i32;
+            wasm:func:entry { start = 0; }
+        }
+        {
+            frame var start: i32;
+            wasm:func:exit { start = 1; }
+        }
+        "#,
+    ] {
+        let mut err = ErrorGen::new("".to_string(), "".to_string(), 0);
+        let res = is_valid_script(script, &mut err);
+        err.report();
+        assert!(res && !err.has_errors, "expected valid: {script}");
+    }
+}
+
+#[test]
+pub fn test_lexical_scopes_invalid() {
+    setup_logger();
+    for script in &[
+        // (a) out-of-group reference: a probe outside the group cannot name its var
+        r#"
+        {
+            frame var start: i32;
+            wasm:func:entry { start = 0; }
+        }
+        wasm:func:exit { start = 1; }
+        "#,
+        // (d) same-scope redeclaration is still an error
+        r#"
+        wasm:func:entry {
+            var a: i32;
+            var a: i32;
+        }
+        "#,
+        // a block local is not visible after the block closes
+        r#"
+        wasm:func:entry {
+            {
+                var b: i32;
+            }
+            b = 1;
+        }
+        "#,
+        // a script with no probes anywhere is an error (grammar no longer forbids it)
+        r#"
+        var x: i32;
+        "#,
+    ] {
+        let mut err = ErrorGen::new("".to_string(), "".to_string(), 0);
+        let res = is_valid_script(script, &mut err);
+        if res || !err.has_errors {
+            error!(
+                "string = '{}' is recognized as valid, but it should not",
+                script
+            );
+        }
+        assert!(err.has_errors, "expected invalid: {script}");
+        assert!(!res, "expected invalid: {script}");
+    }
+}
+
+#[test]
 pub fn test_arity_checks() {
     setup_logger();
 

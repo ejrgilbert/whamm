@@ -7,8 +7,8 @@ use crate::parser::types;
 use crate::parser::types::Statement::LibImport;
 use crate::parser::types::{
     print_bound_vars, print_fns, Annotation, BinOp, Block, CallKind, DataType, DeclModifiers,
-    Definition, Expr, FnId, Location, NumFmt, NumLit, ProbeRule, Rule, RulePart, Script, Statement,
-    UnOp, Value, Whamm, WhammParser, PRATT_PARSER,
+    Definition, Expr, FnId, Group, Location, NumFmt, NumLit, ProbeRule, Rule, RulePart, Script,
+    Statement, UnOp, Value, Whamm, WhammParser, PRATT_PARSER,
 };
 use pest::error::{Error, LineColLocation};
 use pest::iterators::{Pair, Pairs};
@@ -164,17 +164,9 @@ fn to_ast(
 ) -> Result<Whamm, Box<Error<Rule>>> {
     // Create initial AST with Whamm node
     let mut whamm = Whamm::new();
-    let script_count = 0;
 
     match pair.as_rule() {
-        Rule::script => {
-            if let Err(mut e) =
-                parser_entry_point(prov_def, line_idx, &mut whamm, script_count, pair, err)
-            {
-                e.report();
-                exit(1);
-            }
-        }
+        Rule::script => handle_script(prov_def, line_idx, &mut whamm, pair, err),
         rule => {
             err.parse_error(
                 Some(UNEXPECTED_ERR_MSG.to_string()),
@@ -192,119 +184,75 @@ fn to_ast(
 // = Pair Handling Logic =
 // =======================
 
-fn parser_entry_point(
-    prov_def: &[ProviderDef],
-    line_idx: &LineIndex,
-    whamm: &mut Whamm,
-    script_count: usize,
-    pair: Pair<Rule>,
-    err: &mut ErrorGen,
-) -> Result<(), Box<ErrorGen>> {
-    match pair.as_rule() {
-        Rule::script => {
-            handle_script(prov_def, line_idx, whamm, pair, err)?;
-        }
-        Rule::lib_import => handle_lib_import(line_idx, whamm, script_count, pair),
-        Rule::if_stmt => {
-            handle_global_if_stmt(line_idx, whamm, script_count, pair, err);
-        }
-        Rule::statement => {
-            handle_global_statements(line_idx, whamm, script_count, pair, err);
-        }
-        Rule::probe_def => {
-            handle_probe_def(line_idx, whamm, prov_def, script_count, pair, err);
-        }
-        Rule::EOI => {}
-        Rule::fn_def => {
-            handle_fn_def(line_idx, whamm, script_count, pair, err);
-        }
-        rule => {
-            err.parse_error(
-                None,
-                Some(line_idx.linecol(pair.as_span())),
-                vec![
-                    Rule::script,
-                    Rule::statement,
-                    Rule::probe_def,
-                    Rule::EOI,
-                    Rule::fn_def,
-                ],
-                vec![rule],
-            );
-        }
-    }
-    Ok(())
-}
-
 pub fn handle_script(
     prov_def: &[ProviderDef],
     line_idx: &LineIndex,
     whamm: &mut Whamm,
     pair: Pair<Rule>,
     err: &mut ErrorGen,
-) -> Result<(), Box<ErrorGen>> {
-    let base_script = Script::new();
-    let new_script_count = whamm.add_script(base_script);
-
+) {
+    let mut script = Script::new();
     for p in pair.into_inner() {
-        parser_entry_point(prov_def, line_idx, whamm, new_script_count, p, err)?;
+        add_item_to_group(&mut script, prov_def, line_idx, p, err);
     }
-    Ok(())
+    whamm.add_script(script);
 }
 
-pub fn handle_lib_import(
-    line_idx: &LineIndex,
-    whamm: &mut Whamm,
-    script_count: usize,
-    pair: Pair<Rule>,
-) {
-    // Add lib import to the script
-    let script: &mut Script = whamm.scripts.get_mut(script_count).unwrap();
-
-    let lib_name: Pair<Rule> = pair.into_inner().next().unwrap();
-    let lib_import = LibImport {
-        lib_name: lib_name.as_str().parse().unwrap(),
-        loc: Some(Location {
-            line_col: line_idx.linecol(lib_name.as_span()),
-            path: None,
-        }),
-    };
-
-    script.add_global_stmts(vec![lib_import]);
-}
-
-pub fn handle_global_if_stmt(
-    line_idx: &LineIndex,
-    whamm: &mut Whamm,
-    script_count: usize,
-    pair: Pair<Rule>,
-    err: &mut ErrorGen,
-) {
-    // Add global if stmt to the script
-    let script: &mut Script = whamm.scripts.get_mut(script_count).unwrap();
-    script.add_global_stmts(handle_if(pair, line_idx, err));
-}
-
-pub fn handle_global_statements(
-    line_idx: &LineIndex,
-    whamm: &mut Whamm,
-    script_count: usize,
-    pair: Pair<Rule>,
-    err: &mut ErrorGen,
-) {
-    // Add global statements to the script
-    let script: &mut Script = whamm.scripts.get_mut(script_count).unwrap();
-    script.add_global_stmts(handle_stmts(&mut pair.into_inner(), line_idx, err));
-}
-
-pub fn handle_probe_def(
-    line_idx: &LineIndex,
-    whamm: &mut Whamm,
+fn add_item_to_group(
+    group: &mut Group,
     prov_def: &[ProviderDef],
-    script_count: usize,
+    line_idx: &LineIndex,
     pair: Pair<Rule>,
     err: &mut ErrorGen,
 ) {
+    match pair.as_rule() {
+        Rule::lib_import => {
+            let lib_name = pair.into_inner().next().unwrap();
+            group.add_global_stmts(vec![LibImport {
+                lib_name: lib_name.as_str().parse().unwrap(),
+                loc: Some(Location {
+                    line_col: line_idx.linecol(lib_name.as_span()),
+                    path: None,
+                }),
+            }]);
+        }
+        Rule::if_stmt => group.add_global_stmts(handle_if(pair, line_idx, err)),
+        Rule::statement => {
+            group.add_global_stmts(handle_stmts(&mut pair.into_inner(), line_idx, err))
+        }
+        Rule::fn_def => group.fns.push(parse_fn_def(pair, line_idx, err)),
+        Rule::probe_def => {
+            let (probe_rule, predicate, body) = parse_probe_def_parts(pair, line_idx, err);
+            group.add_probe(&probe_rule, prov_def, predicate, body, err);
+        }
+        Rule::group => group
+            .groups
+            .push(handle_group(prov_def, line_idx, pair, err)),
+        Rule::EOI => {}
+        rule => {
+            err.parse_error(
+                None,
+                Some(line_idx.linecol(pair.as_span())),
+                vec![
+                    Rule::lib_import,
+                    Rule::if_stmt,
+                    Rule::statement,
+                    Rule::fn_def,
+                    Rule::probe_def,
+                    Rule::group,
+                    Rule::EOI,
+                ],
+                vec![rule],
+            );
+        }
+    }
+}
+
+fn parse_probe_def_parts(
+    pair: Pair<Rule>,
+    line_idx: &LineIndex,
+    err: &mut ErrorGen,
+) -> (ProbeRule, Option<Expr>, Option<Block>) {
     let mut pair = pair.into_inner();
     let rule_rule = pair.next().unwrap();
     // Get out the rule info
@@ -346,18 +294,10 @@ pub fn handle_probe_def(
         None => (None, None),
     };
 
-    // Add probe definition to the script
-    let script: &mut Script = whamm.scripts.get_mut(script_count).unwrap();
-    script.add_probe(&probe_rule, prov_def, this_predicate, this_body, err);
+    (probe_rule, this_predicate, this_body)
 }
 
-pub fn handle_fn_def(
-    line_idx: &LineIndex,
-    whamm: &mut Whamm,
-    script_count: usize,
-    pair: Pair<Rule>,
-    err: &mut ErrorGen,
-) {
+fn parse_fn_def(pair: Pair<Rule>, line_idx: &LineIndex, err: &mut ErrorGen) -> types::Fn {
     let mut pairs = pair.into_inner();
 
     // Get the function name
@@ -414,9 +354,7 @@ pub fn handle_fn_def(
         Block::default()
     };
 
-    // Add the new function to the current script
-    let script: &mut Script = whamm.scripts.get_mut(script_count).unwrap();
-    script.fns.push(types::Fn {
+    types::Fn {
         runnable_in_report_decl_init: true,
         def: Definition::User,
         name: fn_id,
@@ -424,7 +362,24 @@ pub fn handle_fn_def(
         body,
         results: return_ty,
         scope_id: 0,
-    });
+    }
+}
+
+fn handle_group(
+    prov_def: &[ProviderDef],
+    line_idx: &LineIndex,
+    pair: Pair<Rule>,
+    err: &mut ErrorGen,
+) -> Group {
+    let loc = Location {
+        line_col: line_idx.linecol(pair.as_span()),
+        path: None,
+    };
+    let mut group = Group::new_nested(Some(loc));
+    for p in pair.into_inner() {
+        add_item_to_group(&mut group, prov_def, line_idx, p, err);
+    }
+    group
 }
 
 fn handle_probe_rule(pair: Pair<Rule>, line_idx: &LineIndex, err: &mut ErrorGen) -> ProbeRule {
@@ -475,6 +430,17 @@ fn handle_body(
             handle_if(pair, line_idx, err)
         } else if matches!(pair.as_rule(), Rule::statement) {
             handle_stmts(&mut pair.into_inner(), line_idx, err)
+        } else if matches!(pair.as_rule(), Rule::block) {
+            let block_loc = line_idx.linecol(pair.as_span());
+            let inner = handle_body(&mut pair.into_inner(), block_loc.clone(), line_idx, err);
+            vec![Statement::Scope {
+                block: inner,
+                scope_id: 0,
+                loc: Some(Location {
+                    line_col: block_loc,
+                    path: None,
+                }),
+            }]
         } else {
             break;
         };
