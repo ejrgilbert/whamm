@@ -11,19 +11,19 @@
 */
 
 wasm::br:before {
-  report unshared var taken: i32;
+  report unshared var was_taken: i32;
   // branch always taken for `br`
   // count stores an array of counters
-  taken++;
+  was_taken++;
 }
 
 wasm::br_if:before {
-  report unshared var taken: i32;
+  report unshared var was_taken: i32;
   report unshared var not_taken: i32;
 
   // which branch was taken?
   if (arg0 != 0) {
-    taken++;
+    was_taken++;
   } else {
     not_taken++;
   }

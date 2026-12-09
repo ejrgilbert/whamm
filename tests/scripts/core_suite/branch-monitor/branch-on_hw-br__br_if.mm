@@ -18,7 +18,7 @@ wasm::br_if:before /
 / {
   // which branch was taken?
   var index: u32;
-  index = arg0 != 0 ? 1 : 0;
+  index = taken ? 1 : 0;
 
   // count stores an array of counters
   count[(fid, pc, index)]++;

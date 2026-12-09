@@ -1,11 +1,11 @@
 // Matches _if and br_if events
 wasm::*if:before {
-  report unshared var taken: i32;
+  report unshared var was_taken: i32;
   report unshared var not_taken: i32;
 
   // which branch was taken?
   if (arg0 != 0) {
-    taken++;
+    was_taken++;
   } else {
     not_taken++;
   }
