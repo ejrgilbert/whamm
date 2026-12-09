@@ -1307,6 +1307,12 @@ pub enum Statement {
         init: Option<Expr>,
         loc: Option<Location>,
     },
+    /// A bare `{ }` lexical scope inside a probe/function body
+    Scope {
+        block: Block,
+        scope_id: usize,
+        loc: Option<Location>,
+    },
 }
 impl Statement {
     pub fn loc(&self) -> &Option<Location> {
@@ -1317,6 +1323,7 @@ impl Statement {
             | Statement::Return { loc, .. }
             | Statement::Assign { loc, .. }
             | Statement::SetMap { loc, .. }
+            | Statement::Scope { loc, .. }
             | Statement::Expr { loc, .. } => loc,
         }
     }
@@ -2414,32 +2421,44 @@ impl ProbeRule {
     }
 }
 
+/// A lexical scope container
 #[derive(Default)]
-pub struct Script {
+pub struct Group {
     pub id: u8,
-    /// The rules of the probes that have been used in the Script.
+    /// The rules of the probes used in this scope.
     pub providers: HashMap<String, Provider>,
     pub fns: Vec<Fn>,                     // User-provided
     pub globals: HashMap<String, Global>, // User-provided, should be VarId
     pub global_stmts: Vec<Statement>,
+    /// Nested lexical `{ }` groups.
+    pub groups: Vec<Group>,
     pub scope_id: usize,
+    pub loc: Option<Location>,
 }
-impl Script {
+
+/// A whamm script is just the top-level lexical group (distinguished by its `id`).
+pub type Script = Group;
+
+impl Group {
+    /// An empty top-level root group.
     pub fn new() -> Self {
-        Script {
+        Group {
+            id: u8::MAX, // placeholder til assigned
+            ..Default::default()
+        }
+    }
+
+    /// An empty nested group at the given source location.
+    pub fn new_nested(loc: Option<Location>) -> Self {
+        Group {
             id: u8::MAX,
-            providers: HashMap::new(),
-            fns: vec![],
-            globals: HashMap::new(),
-            global_stmts: vec![],
-            scope_id: 0,
+            loc,
+            ..Default::default()
         }
     }
 
     pub fn add_global_stmts(&mut self, global_statements: Vec<Statement>) {
-        for stmt in global_statements.iter() {
-            self.global_stmts.push(stmt.clone());
-        }
+        self.global_stmts.extend(global_statements);
     }
 
     /// Iterates over all the matched rules, packages, events, and probe mode names
@@ -2452,33 +2471,44 @@ impl Script {
         body: Option<Block>,
         err: &mut ErrorGen,
     ) {
-        let matches = get_matches(probe_rule, def, err);
-        if matches.is_empty() {
-            assert!(err.has_errors);
-        }
+        add_probe_to_providers(&mut self.providers, probe_rule, def, predicate, body, err);
+    }
 
-        // create the location for the entire probe
-        let loc_start = get_loc_with_priority(
-            &probe_rule.provider,
-            &probe_rule.package,
-            &probe_rule.event,
-            &probe_rule.mode,
-        );
+    /// Whether this container declares at least one probe
+    pub fn has_probes(&self) -> bool {
+        !self.providers.is_empty() || self.groups.iter().any(Group::has_probes)
+    }
+}
 
-        let loc_end = if let Some(body) = &body {
-            if let Some(loc) = body.loc.as_ref() {
+/// Merge a user probe definition into a provider taxonomy (`providers`), fanning
+/// it out across every provider/package/event/mode that the rule matches.
+pub fn add_probe_to_providers(
+    providers: &mut HashMap<String, Provider>,
+    probe_rule: &ProbeRule,
+    def: &[ProviderDef],
+    predicate: Option<Expr>,
+    body: Option<Block>,
+    err: &mut ErrorGen,
+) {
+    let matches = get_matches(probe_rule, def, err);
+    if matches.is_empty() {
+        assert!(err.has_errors);
+    }
+
+    // create the location for the entire probe
+    let loc_start = get_loc_with_priority(
+        &probe_rule.provider,
+        &probe_rule.package,
+        &probe_rule.event,
+        &probe_rule.mode,
+    );
+
+    let loc_end = if let Some(body) = &body {
+        if let Some(loc) = body.loc.as_ref() {
+            Some(loc.clone())
+        } else if let Some(predicate) = &predicate {
+            if let Some(loc) = predicate.loc().as_ref() {
                 Some(loc.clone())
-            } else if let Some(predicate) = &predicate {
-                if let Some(loc) = predicate.loc().as_ref() {
-                    Some(loc.clone())
-                } else {
-                    get_loc_with_priority(
-                        &probe_rule.mode,
-                        &probe_rule.event,
-                        &probe_rule.package,
-                        &probe_rule.provider,
-                    )
-                }
             } else {
                 get_loc_with_priority(
                     &probe_rule.mode,
@@ -2494,47 +2524,53 @@ impl Script {
                 &probe_rule.package,
                 &probe_rule.provider,
             )
-        };
-
-        // An empty probe specification (e.g. `:::`) names no provider, package,
-        // event, or mode, so there is no location to anchor the probe to.
-        let (loc_start, loc_end) = match (loc_start, loc_end) {
-            (Some(loc_start), Some(loc_end)) => (loc_start, loc_end),
-            _ => {
-                err.parse_error(
-                    Some(
-                        "empty probe specification: a probe must name at least a provider, \
-                         package, event, or mode"
-                            .to_string(),
-                    ),
-                    None,
-                    vec![],
-                    vec![],
-                );
-                return;
-            }
-        };
-
-        let loc = Location::from(
-            &loc_start.line_col,
-            &loc_end.line_col,
-            loc_start.path.clone(),
-        );
-
-        for prov_match in matches.iter() {
-            let provider = self
-                .providers
-                .entry(prov_match.def.name.clone())
-                .or_insert(Provider::new(prov_match.def.clone()));
-
-            provider.add_probes(
-                loc.clone(),
-                &prov_match.packages,
-                probe_rule,
-                predicate.clone(),
-                body.clone(),
-            );
         }
+    } else {
+        get_loc_with_priority(
+            &probe_rule.mode,
+            &probe_rule.event,
+            &probe_rule.package,
+            &probe_rule.provider,
+        )
+    };
+
+    // An empty probe specification (e.g. `:::`) names no provider, package,
+    // event, or mode, so there is no location to anchor the probe to.
+    let (loc_start, loc_end) = match (loc_start, loc_end) {
+        (Some(loc_start), Some(loc_end)) => (loc_start, loc_end),
+        _ => {
+            err.parse_error(
+                Some(
+                    "empty probe specification: a probe must name at least a provider, \
+                         package, event, or mode"
+                        .to_string(),
+                ),
+                None,
+                vec![],
+                vec![],
+            );
+            return;
+        }
+    };
+
+    let loc = Location::from(
+        &loc_start.line_col,
+        &loc_end.line_col,
+        loc_start.path.clone(),
+    );
+
+    for prov_match in matches.iter() {
+        let provider = providers
+            .entry(prov_match.def.name.clone())
+            .or_insert(Provider::new(prov_match.def.clone()));
+
+        provider.add_probes(
+            loc.clone(),
+            &prov_match.packages,
+            probe_rule,
+            predicate.clone(),
+            body.clone(),
+        );
     }
 }
 
@@ -2733,6 +2769,7 @@ pub fn traverse_expr_mut<T: Default, V: WhammVisitorMut<T>>(visitor: &mut V, exp
 pub trait WhammVisitor<T> {
     fn visit_whamm(&mut self, whamm: &Whamm) -> T;
     fn visit_script(&mut self, script: &Script) -> T;
+    fn visit_group(&mut self, group: &Group) -> T;
     fn visit_provider(&mut self, provider: &Provider) -> T;
     fn visit_package(&mut self, package: &Package) -> T;
     fn visit_event(&mut self, event: &Event) -> T;
@@ -2745,6 +2782,7 @@ pub trait WhammVisitor<T> {
 pub trait WhammVisitorMut<T> {
     fn visit_whamm(&mut self, whamm: &mut Whamm) -> T;
     fn visit_script(&mut self, script: &mut Script) -> T;
+    fn visit_group(&mut self, group: &mut Group) -> T;
     fn visit_provider(&mut self, provider: &mut Provider) -> T;
     fn visit_package(&mut self, package: &mut Package) -> T;
     fn visit_event(&mut self, event: &mut Event) -> T;

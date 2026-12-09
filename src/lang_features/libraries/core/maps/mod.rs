@@ -83,27 +83,25 @@ impl AstVisitor<bool> for MapLibPackage {
     }
 
     fn visit_script(&mut self, script: &Script) -> bool {
-        // visit user-defined functions
-        for f in script.fns.iter() {
-            if self.visit_fn(f) {
-                return true;
+        // visit each scope's decls (script scope + nested groups)
+        for scope in script.scopes.iter() {
+            for f in scope.fns.iter() {
+                if self.visit_fn(f) {
+                    return true;
+                }
             }
-        }
-
-        // visit globals
-        for (name, global) in script.globals.iter() {
-            if let DataType::Map { .. } = global.ty {
-                debug!("{name} is a map!");
-                self.used_in_global_scope = true;
-                return true;
+            for (name, global) in scope.globals.iter() {
+                if let DataType::Map { .. } = global.ty {
+                    debug!("{name} is a map!");
+                    self.used_in_global_scope = true;
+                    return true;
+                }
             }
-        }
-
-        // visit global statements
-        for stmt in script.global_stmts.iter() {
-            if self.visit_stmt(stmt) {
-                self.used_in_global_scope = true;
-                return true;
+            for stmt in scope.global_stmts.iter() {
+                if self.visit_stmt(stmt) {
+                    self.used_in_global_scope = true;
+                    return true;
+                }
             }
         }
 

@@ -96,6 +96,24 @@ impl<'a, 'ir> StmtFolder<'a, 'ir> {
                 init: Some(self.fold_expr(init, table, err)),
                 loc: loc.clone(),
             }),
+            Statement::Scope {
+                block,
+                scope_id,
+                loc,
+            } => {
+                // Fold the block's statements but preserve the nested scope.
+                let mut folded = Block::default();
+                for s in block.stmts.iter() {
+                    folded.extend(self.fold_stmt_inner(s, table, err));
+                }
+                folded.results = block.results.clone();
+                folded.loc = block.loc.clone();
+                Block::from(&Statement::Scope {
+                    block: folded,
+                    scope_id: *scope_id,
+                    loc: loc.clone(),
+                })
+            }
             // LibImport and VarDecl with no init have no expressions to fold.
             Statement::LibImport { .. } | Statement::VarDecl { init: None, .. } => {
                 Block::from(stmt)

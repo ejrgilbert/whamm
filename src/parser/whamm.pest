@@ -2,9 +2,12 @@
 // ---- High-Level Structure ----
 // ==============================
 
-// supports top-level global declarations/initial assignments and probe definitions
-script = { SOI ~ (lib_import | if_stmt | statement | fn_def)* ~ probe_def ~ ( if_stmt | statement | fn_def | probe_def )* ~ EOI }
- 
+// the top-level items of a script
+item = _{ lib_import | if_stmt | statement | fn_def | probe_def | group }
+// a group of shared declarations
+group = { "{" ~ item* ~ "}" }
+script = { SOI ~ item* ~ EOI }
+
 // TODO -- support comma separated list of rules: https://docs.oracle.com/cd/E23824_01/html/E22973/glghi.html#scrolltoc
 probe_def = { PROBE_RULE ~ PUSH(predicate?) ~ block }
 
@@ -130,7 +133,7 @@ statement = { ( decl_init | lib_call | fn_call | special_decl | decl | assignmen
 if_stmt = { "if" ~ "(" ~ expr ~ ")" ~ block ~ (else_stmt | elif) ? }
 elif = { "elif" ~ "(" ~ expr ~ ")" ~ block ~ (else_stmt | elif) ? }
 else_stmt = { "else" ~  block }
-block = { "{" ~ (if_stmt | statement)* ~ "}" }
+block = { "{" ~ (if_stmt | statement | block)* ~ "}" }
 ret = { "return" ~ expr ? }
 
 // calls

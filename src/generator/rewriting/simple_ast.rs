@@ -65,13 +65,10 @@ impl SimpleAST {
     pub fn new(ast: Vec<Script>) -> Self {
         let mut s = Self::default();
 
-        for Script {
-            global_stmts,
-            probes,
-            ..
-        } in ast.iter()
-        {
-            s.global_stmts.extend(global_stmts.to_owned());
+        for Script { scopes, probes, .. } in ast.iter() {
+            for scope in scopes.iter() {
+                s.global_stmts.extend(scope.global_stmts.to_owned());
+            }
             for probe in probes.iter() {
                 s.add_probe(
                     &probe.rule.provider.name,

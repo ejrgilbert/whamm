@@ -11,12 +11,19 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Default)]
 pub struct Script {
     pub id: u8,
-    pub fns: Vec<crate::parser::types::Fn>, // User-provided
     pub req_globals: WhammParams,
-    pub globals: HashMap<String, Global>, // User-provided, should be VarId
-    pub global_stmts: Vec<Statement>,
+    pub scopes: Vec<ScopeDecls>,
     /// The rules of the probes that have been used in the Script.
     pub probes: Vec<Probe>,
+}
+
+/// A lexical scope's declarations, tagged with its scope id so emission stays scope-aware.
+#[derive(Clone, Default)]
+pub struct ScopeDecls {
+    pub scope_id: usize,
+    pub fns: Vec<crate::parser::types::Fn>, // User-provided
+    pub globals: HashMap<String, Global>,   // User-provided, should be VarId
+    pub global_stmts: Vec<Statement>,
 }
 
 #[derive(Clone, Debug)]

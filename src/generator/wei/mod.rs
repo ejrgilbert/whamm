@@ -83,13 +83,6 @@ impl WeiGenerator<'_, '_, '_> {
             script_id: script.id,
         });
 
-        // visit fns
-        script.fns.iter_mut().for_each(|f| {
-            self.visit_fn(f);
-        });
-        // inject globals
-        self.visit_globals(&script.globals);
-        // visit global statements
         if !script.req_globals.params.is_empty() {
             let mut list = String::new();
             for req in script.req_globals.params.iter() {
@@ -97,7 +90,15 @@ impl WeiGenerator<'_, '_, '_> {
             }
             unimplemented!("`wei` does not support engine-provided global definitions yet. You requested:\n{list}")
         }
-        self.visit_global_stmts(&mut script.global_stmts);
+        for scope in script.scopes.iter_mut() {
+            self.emitter.table.enter_scope_by_id(scope.scope_id);
+            scope.fns.iter_mut().for_each(|f| {
+                self.visit_fn(f);
+            });
+            self.visit_globals(&scope.globals);
+            self.visit_global_stmts(&mut scope.global_stmts);
+            self.emitter.table.pop_scope();
+        }
         // Merge probes with identical export-name signatures before visiting.
         // Two probes that would produce the same export name (same rule + same body/pred
         // param types + same alloc/static-lib structure) need their bodies combined into
@@ -785,6 +786,7 @@ fn rename_vars_in_stmt(stmt: &mut Statement, renames: &HashMap<String, String>) 
                 rename_vars_in_expr(init_expr, renames);
             }
         }
+        Statement::Scope { block, .. } => rename_vars_in_block(block, renames),
         Statement::LibImport { .. } => {}
     }
 }

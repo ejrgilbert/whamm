@@ -76,25 +76,23 @@ impl AstVisitor<bool> for IOPackage {
     }
 
     fn visit_script(&mut self, script: &Script) -> bool {
-        // visit user-defined functions
-        for f in script.fns.iter() {
-            if self.visit_fn(f) {
-                return true;
+        // visit each scope's decls (script scope + nested groups)
+        for scope in script.scopes.iter() {
+            for f in scope.fns.iter() {
+                if self.visit_fn(f) {
+                    return true;
+                }
             }
-        }
-
-        // visit globals
-        for (name, global) in script.globals.iter() {
-            if global.report {
-                debug!("{name} is a report variable!");
-                return true;
+            for (name, global) in scope.globals.iter() {
+                if global.report {
+                    debug!("{name} is a report variable!");
+                    return true;
+                }
             }
-        }
-
-        // visit global statements
-        for stmt in script.global_stmts.iter() {
-            if self.visit_stmt(stmt) {
-                return true;
+            for stmt in scope.global_stmts.iter() {
+                if self.visit_stmt(stmt) {
+                    return true;
+                }
             }
         }
 
