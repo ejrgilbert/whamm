@@ -7,6 +7,7 @@ use crate::emitter::rewriting::rules::data_segments::{
 };
 use crate::lang_features::libraries::registry::WasmRegistry;
 use crate::lang_features::type_utils::strings::StringUtils;
+use crate::parser::intrinsics::{Intrinsic, Memid};
 use crate::parser::types::Definition::User;
 use crate::parser::types::{
     expr_to_value, expr_to_wasm_val, BinOp, CallKind, DataType, Definition, Expr, Location, NumLit,
@@ -1752,10 +1753,15 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
             ));
         }
 
+        // Migrated builtins lower through their `Fold` impl; the rest still
+        // dispatch by name below.
+        if let Some(foldable) = lookup_fold(target_fn_name) {
+            return foldable.fold(self, &folded_args, table, err);
+        }
+
         match target_fn_name {
             "addr" => self.handle_addr(call, &folded_args, table, err),
             "len" => self.handle_len(call, &folded_args, table, err),
-            "memid" => self.handle_mem(&folded_args, table, err),
             "active_data_start" => self.handle_active_data_start(call, &folded_args, err),
             "active_data_len" => self.handle_active_data_len(call, &folded_args, err),
             "page_size" => self.handle_page_size_of(call, &folded_args, err),
@@ -1905,54 +1911,6 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
             val: Value::gen_u32(s.len() as u32),
             loc: None,
         }
-    }
-
-    fn handle_mem(&mut self, args: &[Expr], table: &SymbolTable, err: &mut ErrorGen) -> Expr {
-        // `memid` is overloaded: takes a library handle/bytes/or str
-        let arg = &args[0];
-        let loc = arg.loc().clone();
-
-        // Library handle -> its imported memory.
-        if let Expr::VarId { name, .. } = arg {
-            if let Some(Record::Library { mem_id, .. }) = table.lookup_lib(name, false) {
-                return match mem_id {
-                    Some(mem_id) => Expr::Primitive {
-                        val: Value::gen_u32(*mem_id),
-                        loc: None,
-                    },
-                    None => {
-                        err.add_instr_error_at(
-                            &format!("memory has not been imported for library `{name}`"),
-                            &loc,
-                        );
-                        zero(&DataType::U32, None)
-                    }
-                };
-            }
-        }
-
-        // bytes / str: instrumentation memory!
-        if let Expr::Primitive {
-            val: Value::Bytes { mem_id, .. },
-            ..
-        } = self.fold_expr_inner(arg, table, err)
-        {
-            return Expr::Primitive {
-                val: Value::gen_u32(mem_id),
-                loc,
-            };
-        }
-        if let Some(str_addr) = self.emitted_strings.values().next() {
-            return Expr::Primitive {
-                val: Value::gen_u32(str_addr.mem_id),
-                loc,
-            };
-        }
-        err.add_instr_error_at(
-            "cannot resolve the memory for this value (no bytes were emitted for it)",
-            &loc,
-        );
-        zero(&DataType::U32, None)
     }
 
     fn fold_var_id(&mut self, var_id: &Expr, table: &SymbolTable) -> Expr {
@@ -2130,5 +2088,76 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
             _ => None,
         };
         (lhs_val, rhs_val)
+    }
+}
+
+/// Registry of the foldable intrinsics.
+static FOLDERS: &[&dyn Fold] = &[&Memid];
+fn lookup_fold(name: &str) -> Option<&'static dyn Fold> {
+    FOLDERS.iter().copied().find(|f| f.name() == name)
+}
+
+trait Fold: Intrinsic {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        args: &[Expr],
+        table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr;
+}
+
+impl Fold for Memid {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        args: &[Expr],
+        table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        let arg = &args[0];
+        let loc = arg.loc().clone();
+
+        // Library handle -> its imported memory.
+        if let Expr::VarId { name, .. } = arg {
+            if let Some(Record::Library { mem_id, .. }) = table.lookup_lib(name, false) {
+                return match mem_id {
+                    Some(mem_id) => Expr::Primitive {
+                        val: Value::gen_u32(*mem_id),
+                        loc: None,
+                    },
+                    None => {
+                        err.add_instr_error_at(
+                            &format!("memory has not been imported for library `{name}`"),
+                            &loc,
+                        );
+                        zero(&DataType::U32, None)
+                    }
+                };
+            }
+        }
+
+        // bytes / str: instrumentation memory.
+        if let Expr::Primitive {
+            val: Value::Bytes { mem_id, .. },
+            ..
+        } = folder.fold_expr_inner(arg, table, err)
+        {
+            return Expr::Primitive {
+                val: Value::gen_u32(mem_id),
+                loc,
+            };
+        }
+        if let Some(str_addr) = folder.emitted_strings.values().next() {
+            return Expr::Primitive {
+                val: Value::gen_u32(str_addr.mem_id),
+                loc,
+            };
+        }
+        err.add_instr_error_at(
+            "cannot resolve the memory for this value (no bytes were emitted for it)",
+            &loc,
+        );
+        zero(&DataType::U32, None)
     }
 }

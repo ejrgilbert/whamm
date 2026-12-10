@@ -25,7 +25,17 @@ pub enum GenericConstraint {
     Numeric,
     Int,
     Float,
+    /// A named set of concrete types
+    TypeClass(&'static str),
     Top,
+}
+
+/// The concrete types each named type-class admits
+fn type_class_members(name: &str) -> &'static [DataType] {
+    match name {
+        "MemSource" => &[DataType::Lib, DataType::Str, DataType::Bytes],
+        _ => &[],
+    }
 }
 
 impl Display for GenericConstraint {
@@ -37,6 +47,7 @@ impl Display for GenericConstraint {
             GenericConstraint::Int => write!(f, "int"),
             GenericConstraint::Float => write!(f, "float"),
             GenericConstraint::Top => write!(f, "unknown"),
+            GenericConstraint::TypeClass(name) => write!(f, "{name}"),
             GenericConstraint::Exact(ty) => write!(f, "{ty}"),
         }
     }
@@ -49,6 +60,7 @@ impl GenericConstraint {
             GenericConstraint::Exact(ty) => vec![ty.clone()],
             GenericConstraint::Int => vec![DataType::I32, DataType::I64],
             GenericConstraint::Float => vec![DataType::F32, DataType::F64],
+            GenericConstraint::TypeClass(name) => type_class_members(name).to_vec(),
             GenericConstraint::Numeric | GenericConstraint::Top => {
                 vec![DataType::I32, DataType::I64, DataType::F32, DataType::F64]
             }
@@ -67,6 +79,7 @@ impl GenericConstraint {
             GenericConstraint::Numeric => ty.is_numeric(),
             GenericConstraint::Int => is_integer(ty),
             GenericConstraint::Float => is_float(ty),
+            GenericConstraint::TypeClass(name) => type_class_members(name).contains(ty),
             GenericConstraint::Top => true,
         }
     }
@@ -90,6 +103,10 @@ impl GenericConstraint {
 
             // Incompatible categories
             (Int, Float) | (Float, Int) => None,
+
+            // Two identical type-classes meet to themselves; anything else is unsatisfiable.
+            (TypeClass(a), TypeClass(b)) => (a == b).then(|| TypeClass(*a)),
+            (TypeClass(_), _) | (_, TypeClass(_)) => None,
 
             // equivalent categories or unhandled lattice changes
             (a, b) => {

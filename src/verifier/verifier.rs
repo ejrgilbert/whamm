@@ -2,6 +2,7 @@ use crate::common::error::ErrorGen;
 use crate::common::rule_tracker::RuleTracker;
 use crate::generator::ast::StackReq;
 use crate::parser::generic_constraint::GenericConstraint;
+use crate::parser::intrinsics::{self, ParamTy};
 use crate::parser::provider_handler::{Event, Package, Probe, Provider};
 use crate::parser::types::Definition::{CompilerDynamic, CompilerStatic};
 use crate::parser::types::{
@@ -1303,17 +1304,58 @@ impl<'a> TypeChecker<'a> {
                     return ret_ty.clone();
                 }
 
+                // Check the signature of the global intrinsics.
+                if matches!(kind, CallKind::Global { .. }) {
+                    if let Some(intrinsic) = intrinsics::lookup_global(fn_name) {
+                        let actual_tys: Vec<DataType> =
+                            actual_param_tys.iter().flatten().cloned().collect();
+                        let sig = intrinsic.signature();
+                        let matches_sig = sig.params.len() == actual_tys.len()
+                            && sig
+                                .params
+                                .iter()
+                                .zip(&actual_tys)
+                                .all(|(param, a)| param.ty.accepts(a));
+                        if !matches_sig {
+                            let args = actual_tys
+                                .iter()
+                                .map(|t| t.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.err.type_check_error(
+                                format!(
+                                    "no matching signature for `{fn_name}` with argument types ({args})"
+                                ),
+                                &call_loc,
+                            );
+                            return ret_ty.clone();
+                        }
+                        // Coerce each `Exact` param's arg via the shared cast helper.
+                        for (i, param) in sig.params.iter().enumerate() {
+                            if let ParamTy::Exact(expected) = &param.ty {
+                                if let Some(Some(actual)) = actual_param_tys.get(i) {
+                                    if expected != actual {
+                                        let arg = args.get_mut(i).unwrap();
+                                        let arg_loc = arg.loc().clone().unwrap();
+                                        attempt_implicit_cast(
+                                            arg,
+                                            expected,
+                                            actual,
+                                            &Some(arg_loc.line_col),
+                                            "value",
+                                            self.err,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return InferTy::Known(sig.ret.resolve());
+                    }
+                }
+
                 for (i, (expected, actual)) in
                     params.iter().zip(actual_param_tys.iter()).enumerate()
                 {
-                    if fn_name == "memid"
-                        && matches!(
-                            actual,
-                            Some(DataType::Lib | DataType::Str | DataType::Bytes)
-                        )
-                    {
-                        continue;
-                    }
                     match (expected, actual) {
                         (Some(expected), Some(actual)) => {
                             // if actual is a tuple, it's not structurally equal

@@ -517,6 +517,15 @@ fn instrument_bool_ops() -> Result<()> {
 }
 
 #[test]
+fn instrument_intrinsic_errors() -> Result<()> {
+    setup_logger();
+    let processed_scripts = setup_tests("core_suite/intrinsic-errors");
+    assert!(!processed_scripts.is_empty());
+
+    run_core_suite("intrinsic-errors", processed_scripts, true, true)
+}
+
+#[test]
 #[should_panic(expected = "block-structured `alt` guarded by a runtime predicate")]
 fn block_alt_with_predicate_is_unimplemented() {
     setup_logger();
