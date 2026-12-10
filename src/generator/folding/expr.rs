@@ -7,7 +7,9 @@ use crate::emitter::rewriting::rules::data_segments::{
 };
 use crate::lang_features::libraries::registry::WasmRegistry;
 use crate::lang_features::type_utils::strings::StringUtils;
-use crate::parser::intrinsics::{Intrinsic, Memid};
+use crate::parser::intrinsics::{
+    ActiveDataLen, ActiveDataStart, Intrinsic, Memid, MemSize, PageSize,
+};
 use crate::parser::types::Definition::User;
 use crate::parser::types::{
     expr_to_value, expr_to_wasm_val, BinOp, CallKind, DataType, Definition, Expr, Location, NumLit,
@@ -1756,16 +1758,12 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
         // Migrated builtins lower through their `Fold` impl; the rest still
         // dispatch by name below.
         if let Some(foldable) = lookup_fold(target_fn_name) {
-            return foldable.fold(self, &folded_args, table, err);
+            return foldable.fold(self, call, &folded_args, table, err);
         }
 
         match target_fn_name {
             "addr" => self.handle_addr(call, &folded_args, table, err),
             "len" => self.handle_len(call, &folded_args, table, err),
-            "active_data_start" => self.handle_active_data_start(call, &folded_args, err),
-            "active_data_len" => self.handle_active_data_len(call, &folded_args, err),
-            "page_size" => self.handle_page_size_of(call, &folded_args, err),
-            "mem_size" => self.handle_mem_size(call, &folded_args, err),
             _ => {
                 let Expr::Call {
                     fn_target,
@@ -1783,86 +1781,6 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                     loc: loc.clone(),
                 }
             }
-        }
-    }
-
-    fn check_mem_id(&self, orig_call: &Expr, args: &[Expr], err: &mut ErrorGen) -> Option<u32> {
-        let mem_id = Self::get_u32(&args[0])?;
-        if !mem_id_exists(self.app_wasm, MemoryID(mem_id)) {
-            err.add_instr_error_at(&format!("no memory with id {mem_id}"), orig_call.loc());
-            return None;
-        }
-        Some(mem_id)
-    }
-
-    fn fold_mem_builtin(
-        &self,
-        orig_call: &Expr,
-        args: &[Expr],
-        err: &mut ErrorGen,
-        value_of: impl FnOnce(u32) -> u32,
-    ) -> Expr {
-        if Self::get_u32(&args[0]).is_none() {
-            return orig_call.clone();
-        }
-        let val = match self.check_mem_id(orig_call, args, err) {
-            Some(mem_id) => value_of(mem_id),
-            None => 0,
-        };
-        Expr::Primitive {
-            val: Value::gen_u32(val),
-            loc: orig_call.loc().clone(),
-        }
-    }
-
-    fn handle_active_data_start(
-        &self,
-        orig_call: &Expr,
-        args: &[Expr],
-        err: &mut ErrorGen,
-    ) -> Expr {
-        self.fold_mem_builtin(orig_call, args, err, |mem_id| {
-            get_active_data_start(self.app_wasm, MemoryID(mem_id))
-        })
-    }
-
-    fn handle_active_data_len(&self, orig_call: &Expr, args: &[Expr], err: &mut ErrorGen) -> Expr {
-        self.fold_mem_builtin(orig_call, args, err, |mem_id| {
-            get_active_data_len(self.app_wasm, MemoryID(mem_id))
-        })
-    }
-
-    fn handle_page_size_of(&self, orig_call: &Expr, args: &[Expr], err: &mut ErrorGen) -> Expr {
-        self.fold_mem_builtin(orig_call, args, err, |mem_id| {
-            get_page_size_of(self.app_wasm, MemoryID(mem_id))
-        })
-    }
-
-    fn handle_mem_size(&self, orig_call: &Expr, args: &[Expr], err: &mut ErrorGen) -> Expr {
-        if Self::get_u32(&args[0]).is_none() {
-            err.add_instr_error_at("mem_size expects a constant memory index", args[0].loc());
-            return zero(&DataType::U32, orig_call.loc().clone());
-        }
-        if self.check_mem_id(orig_call, args, err).is_none() {
-            return Expr::Primitive {
-                val: Value::gen_u32(0),
-                loc: orig_call.loc().clone(),
-            };
-        }
-        let Expr::Call {
-            fn_target,
-            kind,
-            loc,
-            ..
-        } = orig_call
-        else {
-            unreachable!();
-        };
-        Expr::Call {
-            fn_target: fn_target.clone(),
-            args: args.to_vec(),
-            kind: kind.clone(),
-            loc: loc.clone(),
         }
     }
 
@@ -2092,7 +2010,13 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
 }
 
 /// Registry of the foldable intrinsics.
-static FOLDERS: &[&dyn Fold] = &[&Memid];
+static FOLDERS: &[&dyn Fold] = &[
+    &Memid,
+    &PageSize,
+    &ActiveDataStart,
+    &ActiveDataLen,
+    &MemSize,
+];
 fn lookup_fold(name: &str) -> Option<&'static dyn Fold> {
     FOLDERS.iter().copied().find(|f| f.name() == name)
 }
@@ -2101,16 +2025,55 @@ trait Fold: Intrinsic {
     fn fold(
         &self,
         folder: &mut ExprFolder,
+        call: &Expr,
         args: &[Expr],
         table: &SymbolTable,
         err: &mut ErrorGen,
     ) -> Expr;
 }
 
+/// Validate that `args[0]` is a constant memory index naming an existing memory.
+fn check_mem_id(
+    app_wasm: &Module,
+    orig_call: &Expr,
+    args: &[Expr],
+    err: &mut ErrorGen,
+) -> Option<u32> {
+    let mem_id = ExprFolder::get_u32(&args[0])?;
+    if !mem_id_exists(app_wasm, MemoryID(mem_id)) {
+        err.add_instr_error_at(&format!("no memory with id {mem_id}"), orig_call.loc());
+        return None;
+    }
+    Some(mem_id)
+}
+
+/// Fold a memory builtin to a constant when its memory index is const and
+/// resolvable; otherwise leave the call for the emitter.
+fn fold_mem_builtin(
+    app_wasm: &Module,
+    orig_call: &Expr,
+    args: &[Expr],
+    err: &mut ErrorGen,
+    value_of: impl FnOnce(u32) -> u32,
+) -> Expr {
+    if ExprFolder::get_u32(&args[0]).is_none() {
+        return orig_call.clone();
+    }
+    let val = match check_mem_id(app_wasm, orig_call, args, err) {
+        Some(mem_id) => value_of(mem_id),
+        None => 0,
+    };
+    Expr::Primitive {
+        val: Value::gen_u32(val),
+        loc: orig_call.loc().clone(),
+    }
+}
+
 impl Fold for Memid {
     fn fold(
         &self,
         folder: &mut ExprFolder,
+        _call: &Expr,
         args: &[Expr],
         table: &SymbolTable,
         err: &mut ErrorGen,
@@ -2159,5 +2122,87 @@ impl Fold for Memid {
             &loc,
         );
         zero(&DataType::U32, None)
+    }
+}
+
+impl Fold for PageSize {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        _table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        fold_mem_builtin(folder.app_wasm, call, args, err, |mem_id| {
+            get_page_size_of(folder.app_wasm, MemoryID(mem_id))
+        })
+    }
+}
+
+impl Fold for ActiveDataStart {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        _table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        fold_mem_builtin(folder.app_wasm, call, args, err, |mem_id| {
+            get_active_data_start(folder.app_wasm, MemoryID(mem_id))
+        })
+    }
+}
+
+impl Fold for ActiveDataLen {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        _table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        fold_mem_builtin(folder.app_wasm, call, args, err, |mem_id| {
+            get_active_data_len(folder.app_wasm, MemoryID(mem_id))
+        })
+    }
+}
+
+impl Fold for MemSize {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        _table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        if ExprFolder::get_u32(&args[0]).is_none() {
+            err.add_instr_error_at("mem_size expects a constant memory index", args[0].loc());
+            return zero(&DataType::U32, call.loc().clone());
+        }
+        if check_mem_id(folder.app_wasm, call, args, err).is_none() {
+            return Expr::Primitive {
+                val: Value::gen_u32(0),
+                loc: call.loc().clone(),
+            };
+        }
+        let Expr::Call {
+            fn_target,
+            kind,
+            loc,
+            ..
+        } = call
+        else {
+            unreachable!();
+        };
+        Expr::Call {
+            fn_target: fn_target.clone(),
+            args: args.to_vec(),
+            kind: kind.clone(),
+            loc: loc.clone(),
+        }
     }
 }

@@ -8,11 +8,17 @@ use crate::parser::types::DataType;
 
 mod defs;
 
-pub use defs::Memid;
+pub use defs::{ActiveDataLen, ActiveDataStart, Memid, MemSize, PageSize};
 
 /// All registered intrinsics.
 pub fn intrinsics() -> &'static [&'static dyn Intrinsic] {
-    static REGISTRY: &[&dyn Intrinsic] = &[&defs::Memid];
+    static REGISTRY: &[&dyn Intrinsic] = &[
+        &defs::Memid,
+        &defs::PageSize,
+        &defs::ActiveDataStart,
+        &defs::ActiveDataLen,
+        &defs::MemSize,
+    ];
     REGISTRY
 }
 
