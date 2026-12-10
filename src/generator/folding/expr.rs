@@ -8,7 +8,8 @@ use crate::emitter::rewriting::rules::data_segments::{
 use crate::lang_features::libraries::registry::WasmRegistry;
 use crate::lang_features::type_utils::strings::StringUtils;
 use crate::parser::intrinsics::{
-    ActiveDataLen, ActiveDataStart, Intrinsic, Memid, MemSize, PageSize,
+    ActiveDataLen, ActiveDataStart, BytesAddr, BytesLen, Intrinsic, Memid, MemSize, Namespace,
+    PageSize, ReceiverClass, StrAddr, StrContains, StrEndsWith, StrLen, StrStartsWith,
 };
 use crate::parser::types::Definition::User;
 use crate::parser::types::{
@@ -143,95 +144,9 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                 );
             }
         }
-        match receiver_ty {
-            DataType::Str => Some(self.fold_string_utils_call(func_name, &val, arg_vals, loc, err)),
-            DataType::Bytes => Some(self.fold_bytes_utils_call(func_name, &val, loc, err)),
-            _ => unreachable!("Utility functions not supported for type: {receiver_ty}"),
-        }
-    }
-
-    fn fold_bytes_utils_call(
-        &mut self,
-        fn_name: &str,
-        val: &Value,
-        loc: &Option<Location>,
-        err: &mut ErrorGen,
-    ) -> Expr {
-        let Value::Bytes { addr, len, .. } = val else {
-            err.add_internal_error(
-                &format!("expected a bytes value for a bytes utility call, got: {val:?}"),
-                loc,
-            );
-            return Expr::Primitive {
-                val: Value::gen_u32(0),
-                loc: loc.clone(),
-            };
-        };
-        let res = match fn_name {
-            "addr" => *addr,
-            "len" => *len,
-            _ => unreachable!("Unrecognized bytes utility function name: {:?}", fn_name),
-        };
-        Expr::Primitive {
-            val: Value::gen_u32(res),
-            loc: loc.clone(),
-        }
-    }
-
-    fn fold_string_utils_call(
-        &mut self,
-        fn_name: &str,
-        val: &Value,
-        args: Vec<Value>,
-        loc: &Option<Location>,
-        err: &mut ErrorGen,
-    ) -> Expr {
-        match fn_name {
-            "len" => {
-                let res = StringUtils::len(val);
-                Expr::Primitive {
-                    val: Value::gen_u32(res),
-                    loc: loc.clone(),
-                }
-            }
-            "starts_with" => {
-                let res = StringUtils::starts_with(val, &args);
-                Expr::Primitive {
-                    val: Value::gen_bool(res),
-                    loc: loc.clone(),
-                }
-            }
-            "ends_with" => {
-                let res = StringUtils::ends_with(val, &args);
-                Expr::Primitive {
-                    val: Value::gen_bool(res),
-                    loc: loc.clone(),
-                }
-            }
-            "contains" => {
-                let res = StringUtils::contains(val, &args);
-                Expr::Primitive {
-                    val: Value::gen_bool(res),
-                    loc: loc.clone(),
-                }
-            }
-            "addr" => {
-                let res = match StringUtils::addr(val, self.emitted_strings) {
-                    Some(res) => res,
-                    None => {
-                        err.add_internal_error(
-                            "could not resolve the address of a string that was not emitted into memory",
-                            loc,
-                        );
-                        0
-                    }
-                };
-                Expr::Primitive {
-                    val: Value::gen_u32(res),
-                    loc: loc.clone(),
-                }
-            }
-            _ => unreachable!("Unrecognized string utility function name: {:?}", fn_name),
+        match lookup_method_fold(receiver_ty, func_name) {
+            Some(m) => Some(m.fold(self, &val, &arg_vals, loc, err)),
+            None => unreachable!("Utility functions not supported for type: {receiver_ty}"),
         }
     }
 
@@ -2205,4 +2120,173 @@ impl Fold for MemSize {
             loc: loc.clone(),
         }
     }
+}
+
+/// Registry of the foldable type methods.
+static METHOD_FOLDERS: &[&dyn FoldMethod] = &[
+    &StrLen,
+    &StrAddr,
+    &StrContains,
+    &StrStartsWith,
+    &StrEndsWith,
+    &BytesAddr,
+    &BytesLen,
+];
+fn lookup_method_fold(
+    receiver_ty: &DataType,
+    name: &str,
+) -> Option<&'static dyn FoldMethod> {
+    METHOD_FOLDERS.iter().copied().find(|f| {
+        f.name() == name
+            && matches!(f.namespace(), Namespace::Method(ReceiverClass::Exact(t)) if &t == receiver_ty)
+    })
+}
+
+trait FoldMethod: Intrinsic {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        receiver: &Value,
+        args: &[Value],
+        loc: &Option<Location>,
+        err: &mut ErrorGen,
+    ) -> Expr;
+}
+
+impl FoldMethod for StrLen {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        _args: &[Value],
+        loc: &Option<Location>,
+        _err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_u32(StringUtils::len(receiver)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for StrAddr {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        receiver: &Value,
+        _args: &[Value],
+        loc: &Option<Location>,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        let res = match StringUtils::addr(receiver, folder.emitted_strings) {
+            Some(res) => res,
+            None => {
+                err.add_internal_error(
+                    "could not resolve the address of a string that was not emitted into memory",
+                    loc,
+                );
+                0
+            }
+        };
+        Expr::Primitive {
+            val: Value::gen_u32(res),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for StrContains {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        args: &[Value],
+        loc: &Option<Location>,
+        _err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_bool(StringUtils::contains(receiver, args)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for StrStartsWith {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        args: &[Value],
+        loc: &Option<Location>,
+        _err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_bool(StringUtils::starts_with(receiver, args)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for StrEndsWith {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        args: &[Value],
+        loc: &Option<Location>,
+        _err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_bool(StringUtils::ends_with(receiver, args)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for BytesAddr {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        _args: &[Value],
+        loc: &Option<Location>,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_u32(bytes_field(receiver, loc, err, |addr, _len| addr)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for BytesLen {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        _args: &[Value],
+        loc: &Option<Location>,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_u32(bytes_field(receiver, loc, err, |_addr, len| len)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+fn bytes_field(
+    val: &Value,
+    loc: &Option<Location>,
+    err: &mut ErrorGen,
+    select: impl FnOnce(u32, u32) -> u32,
+) -> u32 {
+    let Value::Bytes { addr, len, .. } = val else {
+        err.add_internal_error(
+            &format!("expected a bytes value for a bytes utility call, got: {val:?}"),
+            loc,
+        );
+        return 0;
+    };
+    select(*addr, *len)
 }

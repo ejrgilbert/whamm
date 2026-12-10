@@ -8,7 +8,10 @@ use crate::parser::types::DataType;
 
 mod defs;
 
-pub use defs::{ActiveDataLen, ActiveDataStart, Memid, MemSize, PageSize};
+pub use defs::{
+    ActiveDataLen, ActiveDataStart, BytesAddr, BytesLen, Memid, MemSize, PageSize, StrAddr,
+    StrContains, StrEndsWith, StrLen, StrStartsWith,
+};
 
 /// All registered intrinsics.
 pub fn intrinsics() -> &'static [&'static dyn Intrinsic] {
@@ -18,6 +21,13 @@ pub fn intrinsics() -> &'static [&'static dyn Intrinsic] {
         &defs::ActiveDataStart,
         &defs::ActiveDataLen,
         &defs::MemSize,
+        &defs::StrLen,
+        &defs::StrAddr,
+        &defs::StrContains,
+        &defs::StrStartsWith,
+        &defs::StrEndsWith,
+        &defs::BytesAddr,
+        &defs::BytesLen,
     ];
     REGISTRY
 }
@@ -28,6 +38,14 @@ pub fn lookup_global(name: &str) -> Option<&'static dyn Intrinsic> {
         .iter()
         .copied()
         .find(|i| matches!(i.namespace(), Namespace::Global) && i.name() == name)
+}
+
+/// Look up a type method by its receiver type and name.
+pub fn lookup_method(receiver_ty: &DataType, name: &str) -> Option<&'static dyn Intrinsic> {
+    intrinsics().iter().copied().find(|i| {
+        i.name() == name
+            && matches!(i.namespace(), Namespace::Method(ReceiverClass::Exact(t)) if &t == receiver_ty)
+    })
 }
 
 /// A builtin or type method's identity and type signature.

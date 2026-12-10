@@ -745,6 +745,56 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn check_intrinsic_call(
+        &mut self,
+        intrinsic: &dyn intrinsics::Intrinsic,
+        fn_name: &str,
+        actual_param_tys: &[Option<DataType>],
+        args: &mut [Expr],
+        call_loc: &Option<LineColLocation>,
+    ) -> InferTy {
+        let actual_tys: Vec<DataType> = actual_param_tys.iter().flatten().cloned().collect();
+        let sig = intrinsic.signature();
+        let matches_sig = sig.params.len() == actual_tys.len()
+            && sig
+                .params
+                .iter()
+                .zip(&actual_tys)
+                .all(|(param, a)| param.ty.accepts(a));
+        if !matches_sig {
+            let arg_tys = actual_tys
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.err.type_check_error(
+                format!("no matching signature for `{fn_name}` with argument types ({arg_tys})"),
+                call_loc,
+            );
+            return InferTy::Known(sig.ret.resolve());
+        }
+        // Coerce each `Exact` param's arg via the shared cast helper.
+        for (i, param) in sig.params.iter().enumerate() {
+            if let ParamTy::Exact(expected) = &param.ty {
+                if let Some(Some(actual)) = actual_param_tys.get(i) {
+                    if expected != actual {
+                        let arg = args.get_mut(i).unwrap();
+                        let arg_loc = arg.loc().clone().unwrap();
+                        attempt_implicit_cast(
+                            arg,
+                            expected,
+                            actual,
+                            &Some(arg_loc.line_col),
+                            "value",
+                            self.err,
+                        );
+                    }
+                }
+            }
+        }
+        InferTy::Known(sig.ret.resolve())
+    }
+
     fn visit_expr_impl(&mut self, expr: &mut Expr, cast_to: Option<&DataType>) -> InferTy {
         match expr {
             Expr::Primitive { val, loc } => {
@@ -1304,53 +1354,22 @@ impl<'a> TypeChecker<'a> {
                     return ret_ty.clone();
                 }
 
-                // Check the signature of the global intrinsics.
-                if matches!(kind, CallKind::Global { .. }) {
-                    if let Some(intrinsic) = intrinsics::lookup_global(fn_name) {
-                        let actual_tys: Vec<DataType> =
-                            actual_param_tys.iter().flatten().cloned().collect();
-                        let sig = intrinsic.signature();
-                        let matches_sig = sig.params.len() == actual_tys.len()
-                            && sig
-                                .params
-                                .iter()
-                                .zip(&actual_tys)
-                                .all(|(param, a)| param.ty.accepts(a));
-                        if !matches_sig {
-                            let args = actual_tys
-                                .iter()
-                                .map(|t| t.to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            self.err.type_check_error(
-                                format!(
-                                    "no matching signature for `{fn_name}` with argument types ({args})"
-                                ),
-                                &call_loc,
-                            );
-                            return ret_ty.clone();
-                        }
-                        // Coerce each `Exact` param's arg via the shared cast helper.
-                        for (i, param) in sig.params.iter().enumerate() {
-                            if let ParamTy::Exact(expected) = &param.ty {
-                                if let Some(Some(actual)) = actual_param_tys.get(i) {
-                                    if expected != actual {
-                                        let arg = args.get_mut(i).unwrap();
-                                        let arg_loc = arg.loc().clone().unwrap();
-                                        attempt_implicit_cast(
-                                            arg,
-                                            expected,
-                                            actual,
-                                            &Some(arg_loc.line_col),
-                                            "value",
-                                            self.err,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        return InferTy::Known(sig.ret.resolve());
+                // check against the intrinsics
+                let intrinsic = match kind {
+                    CallKind::Global { .. } => intrinsics::lookup_global(fn_name),
+                    CallKind::TypeUtil { receiver_ty, .. } => {
+                        intrinsics::lookup_method(receiver_ty, fn_name)
                     }
+                    _ => None,
+                };
+                if let Some(intrinsic) = intrinsic {
+                    return self.check_intrinsic_call(
+                        intrinsic,
+                        fn_name,
+                        &actual_param_tys,
+                        args,
+                        &call_loc,
+                    );
                 }
 
                 for (i, (expected, actual)) in

@@ -2,7 +2,9 @@
 
 use crate::generator::ast::StackReq;
 use crate::parser::generic_constraint::GenericConstraint;
-use crate::parser::intrinsics::{Intrinsic, Namespace, Param, ParamTy, RetTy, Signature};
+use crate::parser::intrinsics::{
+    Intrinsic, Namespace, Param, ParamTy, ReceiverClass, RetTy, Signature,
+};
 use crate::parser::types::DataType;
 
 /// `memid(<T: MemSource>) -> u32`: the id of the memory backing an imported
@@ -86,6 +88,104 @@ impl Intrinsic for MemSize {
     }
 }
 
+/// `str.len() -> u32`: the length of the string in bytes.
+pub struct StrLen;
+impl Intrinsic for StrLen {
+    fn name(&self) -> &'static str {
+        "len"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Method(ReceiverClass::Exact(DataType::Str))
+    }
+    fn signature(&self) -> Signature {
+        u32_method_sig()
+    }
+}
+
+/// `str.addr() -> u32`: the address of the string in instrumentation memory.
+pub struct StrAddr;
+impl Intrinsic for StrAddr {
+    fn name(&self) -> &'static str {
+        "addr"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Method(ReceiverClass::Exact(DataType::Str))
+    }
+    fn signature(&self) -> Signature {
+        u32_method_sig()
+    }
+}
+
+/// `str.contains(pattern: str) -> bool`.
+pub struct StrContains;
+impl Intrinsic for StrContains {
+    fn name(&self) -> &'static str {
+        "contains"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Method(ReceiverClass::Exact(DataType::Str))
+    }
+    fn signature(&self) -> Signature {
+        str_predicate_sig("pattern")
+    }
+}
+
+/// `str.starts_with(prefix: str) -> bool`.
+pub struct StrStartsWith;
+impl Intrinsic for StrStartsWith {
+    fn name(&self) -> &'static str {
+        "starts_with"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Method(ReceiverClass::Exact(DataType::Str))
+    }
+    fn signature(&self) -> Signature {
+        str_predicate_sig("prefix")
+    }
+}
+
+/// `str.ends_with(suffix: str) -> bool`.
+pub struct StrEndsWith;
+impl Intrinsic for StrEndsWith {
+    fn name(&self) -> &'static str {
+        "ends_with"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Method(ReceiverClass::Exact(DataType::Str))
+    }
+    fn signature(&self) -> Signature {
+        str_predicate_sig("suffix")
+    }
+}
+
+/// `bytes.addr() -> u32`: the address of the bytes in instrumentation memory.
+pub struct BytesAddr;
+impl Intrinsic for BytesAddr {
+    fn name(&self) -> &'static str {
+        "addr"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Method(ReceiverClass::Exact(DataType::Bytes))
+    }
+    fn signature(&self) -> Signature {
+        u32_method_sig()
+    }
+}
+
+/// `bytes.len() -> u32`: the length of the bytes.
+pub struct BytesLen;
+impl Intrinsic for BytesLen {
+    fn name(&self) -> &'static str {
+        "len"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Method(ReceiverClass::Exact(DataType::Bytes))
+    }
+    fn signature(&self) -> Signature {
+        u32_method_sig()
+    }
+}
+
 fn mem_builtin_sig() -> Signature {
     Signature {
         params: vec![Param {
@@ -93,6 +193,27 @@ fn mem_builtin_sig() -> Signature {
             ty: ParamTy::Exact(DataType::U32),
         }],
         ret: RetTy::Fixed(DataType::U32),
+        req_args: StackReq::None,
+        runnable_in_report_decl_init: true,
+    }
+}
+
+fn u32_method_sig() -> Signature {
+    Signature {
+        params: vec![],
+        ret: RetTy::Fixed(DataType::U32),
+        req_args: StackReq::None,
+        runnable_in_report_decl_init: true,
+    }
+}
+
+fn str_predicate_sig(arg_name: &'static str) -> Signature {
+    Signature {
+        params: vec![Param {
+            name: arg_name,
+            ty: ParamTy::Exact(DataType::Str),
+        }],
+        ret: RetTy::Fixed(DataType::Boolean),
         req_args: StackReq::None,
         runnable_in_report_decl_init: true,
     }
