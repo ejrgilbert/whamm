@@ -9,6 +9,7 @@ use crate::emitter::utils::{
 use crate::emitter::{Emitter, InjectStrategy};
 use crate::generator::ast::{Probe, Script, WhammParams};
 use crate::lang_features::libraries::core::io::io_adapter::IOAdapter;
+use crate::lang_features::libraries::core::LibAdapter;
 use crate::lang_features::libraries::core::maps::map_adapter::MapLibAdapter;
 use crate::lang_features::libraries::core::utils::utils_adapter::UtilsAdapter;
 use crate::lang_features::libraries::registry::WasmRegistry;
@@ -44,7 +45,6 @@ pub struct ModuleEmitter<'a, 'ir> {
     pub registry: &'a mut WasmRegistry,
     /// Whether to emit the extra accessors: `get_<var>`
     pub testing: bool,
-    fn_providing_contexts: Vec<String>,
 }
 
 impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
@@ -72,7 +72,6 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
             table,
             registry,
             testing,
-            fn_providing_contexts: vec!["whamm".to_string()],
         }
     }
 
@@ -109,27 +108,19 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
     // ==== EMIT `func` LOGIC ====
     // ===========================
 
-    pub(crate) fn emit_fn(&mut self, context: &str, f: &Fn) -> Option<FunctionID> {
+    pub(crate) fn emit_fn(&mut self, f: &Fn) -> Option<FunctionID> {
         match f.def {
-            Definition::CompilerDynamic => {
-                if self.fn_providing_contexts.contains(&context.to_string()) {
-                    self.emit_bound_fn(context, f)
-                } else {
-                    unreachable!(
-                            "{} \
-                        Provided fn, but could not find a context to provide the definition, context: {}",
-                            UNEXPECTED_ERR_MSG, context
-                        );
-                }
-            }
-            Definition::CompilerStatic => None, // already handled
+            Definition::CompilerStatic => None, // already handled (inlined/folded)
             Definition::User => {
                 // TODO: only when we're supporting user-defined fns in script...
                 // TODO: Remember to reset locals like what follows:
                 // self.reset_locals_for_function();
                 todo!()
             }
-            Definition::CompilerDerived => panic!("invalid function definition context"),
+            // CompilerDynamic helper fns are emitted via `emit_helper_fn`, not here.
+            Definition::CompilerDynamic | Definition::CompilerDerived => {
+                panic!("{UNEXPECTED_ERR_MSG} unexpected fn definition for emission")
+            }
         }
     }
 
@@ -304,15 +295,12 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
         }
     }
 
-    pub(crate) fn emit_bound_fn(&mut self, context: &str, f: &Fn) -> Option<FunctionID> {
-        if context == "whamm" {
-            match f.name.name.as_str() {
-                "strcmp" => self.emit_whamm_strcmp_fn(f),
-                "strcontains" => self.emit_whamm_strcontains_fn(f),
-                _ => panic!("Provided function ('{}'), but could not find a context to provide the definition, context: {context}", f.name.name),
-            }
-        } else {
-            panic!("Provided function ('{}'), but could not find a context to provide the definition, context: {context}", f.name.name);
+    /// Emit a CompilerDynamic helper function and register its FID.
+    pub(crate) fn emit_helper_fn(&mut self, name: &str) -> Option<FunctionID> {
+        match name {
+            "strcmp" => self.emit_whamm_strcmp_fn(),
+            "strcontains" => self.emit_whamm_strcontains_fn(),
+            _ => panic!("{UNEXPECTED_ERR_MSG} no helper-fn emitter for `{name}`"),
         }
     }
 
@@ -409,7 +397,7 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
         }
     }
 
-    fn emit_whamm_strcmp_fn(&mut self, f: &Fn) -> Option<FunctionID> {
+    fn emit_whamm_strcmp_fn(&mut self) -> Option<FunctionID> {
         let strcmp_params = vec![WirmType::I32, WirmType::I32, WirmType::I32, WirmType::I32];
         let strcmp_result = vec![WirmType::I32];
 
@@ -515,14 +503,12 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
         self.app_wasm
             .set_fn_name(strcmp_id, whamm_inserted_name(STRCMP_FNAME));
 
-        let Record::Fn { addr, .. } = self.table.lookup_fn_mut(&f.name.name)? else {
-            unreachable!("unexpected type")
-        };
-        *addr = Some(*strcmp_id);
+        // Register the FID so call sites can resolve it by the intrinsic name.
+        self.utils_adapter.add_fid(STRCMP_FNAME, *strcmp_id);
         Some(strcmp_id)
     }
 
-    fn emit_whamm_strcontains_fn(&mut self, f: &Fn) -> Option<FunctionID> {
+    fn emit_whamm_strcontains_fn(&mut self) -> Option<FunctionID> {
         // strcmp must be emitted before strcontains (emit_needed_funcs guarantees this order).
         let strcmp_fid = *self
             .app_wasm
@@ -613,10 +599,8 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
         self.app_wasm
             .set_fn_name(strcontains_id, whamm_inserted_name("strcontains"));
 
-        let Record::Fn { addr, .. } = self.table.lookup_fn_mut(&f.name.name)? else {
-            unreachable!("unexpected type")
-        };
-        *addr = Some(*strcontains_id);
+        // Register the FID so call sites can resolve it by the intrinsic name.
+        self.utils_adapter.add_fid("strcontains", *strcontains_id);
         Some(strcontains_id)
     }
 

@@ -3,9 +3,7 @@ use crate::common::error::ErrorGen;
 use crate::generator::ast::StackReq;
 use crate::parser::provider_handler::{BoundFunc, BoundVar, Event, Package, Probe, Provider};
 use crate::parser::types as parser_types;
-use crate::parser::types::{
-    BoundFunction, DeclModifiers, Definition, FnId, Global, WhammVisitorMut,
-};
+use crate::parser::types::{DeclModifiers, Definition, FnId, Global, WhammVisitorMut};
 use crate::verifier::builder_visitor::parser_types::Location;
 use crate::verifier::types::{FoldClass, Record, ScopeType, SymbolTable, ValueLiveness};
 use crate::verifier::verifier::{check_duplicate_id, check_duplicate_id_in_curr_scope};
@@ -721,18 +719,7 @@ impl WhammVisitorMut<()> for SymbolTableBuilder<'_, '_> {
 
         // Add whamm to scope
         let id = self.table.put(name.clone(), whamm_rec);
-
         self.curr_whamm = Some(id);
-
-        // visit fns
-        whamm.fns.iter_mut().for_each(
-            |BoundFunction {
-                 function, req_args, ..
-             }| {
-                self.req_args = req_args.clone();
-                self.visit_fn(function)
-            },
-        );
 
         // visit bound vars
         _ = self.visit_bound_vars(&whamm.bound_vars);

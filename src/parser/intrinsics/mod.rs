@@ -7,7 +7,7 @@ use crate::parser::types::{DataType, Definition};
 mod defs;
 
 pub use defs::{
-    ActiveDataLen, ActiveDataStart, BytesAddr, BytesLen, Memid, MemSize, PageSize, StrAddr,
+    ActiveDataLen, ActiveDataStart, BytesAddr, BytesLen, MemSize, Memid, PageSize, StrAddr,
     StrContains, StrEndsWith, StrLen, StrStartsWith,
 };
 
@@ -22,6 +22,8 @@ pub fn intrinsics() -> &'static [&'static dyn Intrinsic] {
         &defs::Memcpy,
         &defs::WriteStr,
         &defs::ReadStr,
+        &defs::StrCmp,
+        &defs::StrContainsFn,
         &defs::StrLen,
         &defs::StrAddr,
         &defs::StrContains,

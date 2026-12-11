@@ -8,7 +8,7 @@ use crate::emitter::InjectStrategy;
 use crate::generator::ast::Probe;
 use crate::lang_features::libraries::core::maps::map_adapter::{MapLibAdapter, MAP_LIB_MEM_OFFSET};
 use crate::lang_features::libraries::core::utils::utils_adapter::UtilsAdapter;
-use crate::lang_features::type_utils::strings::StringUtils;
+use crate::lang_features::intrinsics::strings::StringUtils;
 use crate::parser::intrinsics;
 use crate::parser::types::{
     BinOp, Block, CallKind, DataType, Definition, Expr, Location, NumLit, Statement, UnOp, Value,
@@ -65,13 +65,6 @@ impl<'a> EmitCtx<'a> {
             err,
         }
     }
-
-    /// Resolve a known-builtin function name to a `CallKind::Global`. Used by
-    /// emit-time call synthesizers (e.g. string utilities) that bypass the
-    /// verifier's resolution path.
-    pub(crate) fn resolve_global_call(&self, fn_name: &str) -> CallKind {
-        self.table.resolve_global_call(fn_name)
-    }
 }
 
 pub fn emit_probes<'h, T: Opcode<'h> + MacroOpcode<'h> + AddLocal>(
@@ -118,12 +111,13 @@ pub(crate) fn as_compiler_static_stmt_call<'a>(
     table: &SymbolTable,
 ) -> Option<CompilerStaticStmtCall<'a>> {
     let Statement::Expr {
-        expr: Expr::Call {
-            fn_target,
-            args,
-            kind,
-            ..
-        },
+        expr:
+            Expr::Call {
+                fn_target,
+                args,
+                kind,
+                ..
+            },
         ..
     } = stmt
     else {
@@ -134,7 +128,13 @@ pub(crate) fn as_compiler_static_stmt_call<'a>(
         _ => return None,
     };
     let ret_ty = match kind {
-        CallKind::Intrinsic { name } => intrinsics::lookup_global(name)?.signature().ret.resolve(),
+        CallKind::Intrinsic { name } => {
+            let intr = intrinsics::lookup_global(name)?;
+            if !matches!(intr.definition(), Definition::CompilerStatic) {
+                return None;
+            }
+            intr.signature().ret.resolve()
+        }
         CallKind::Global { rec_id, .. } => {
             let Record::Fn { def, ret_ty, .. } = table.get_record(*rec_id)? else {
                 unreachable!("CallKind::Global resolved to non-Fn record");
@@ -494,11 +494,12 @@ fn get_ret_tys_for(expr: &Expr, ctx: &mut EmitCtx) -> Vec<DataType> {
             };
             results.clone()
         }
-        CallKind::TypeUtil { receiver_ty, .. } => match intrinsics::lookup_method(receiver_ty, fn_name)
-        {
-            Some(i) => vec![i.signature().ret.resolve()],
-            None => unreachable!("CallKind::TypeUtil resolved to unknown method `{fn_name}`"),
-        },
+        CallKind::TypeUtil { receiver_ty, .. } => {
+            match intrinsics::lookup_method(receiver_ty, fn_name) {
+                Some(i) => vec![i.signature().ret.resolve()],
+                None => unreachable!("CallKind::TypeUtil resolved to unknown method `{fn_name}`"),
+            }
+        }
         CallKind::Intrinsic { name } => match intrinsics::lookup_global(name) {
             Some(i) => vec![i.signature().ret.resolve()],
             None => unreachable!("CallKind::Intrinsic resolved to unknown builtin `{name}`"),
@@ -1280,6 +1281,18 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
             }
 
             if let CallKind::Intrinsic { name } = kind {
+                let def = intrinsics::lookup_global(name)
+                    .map(|i| i.definition())
+                    .unwrap_or(Definition::CompilerStatic);
+                if matches!(def, Definition::CompilerDynamic) {
+                    // push args then call the registered FID for this intrinsic
+                    let mut is_success = true;
+                    for arg in args.iter() {
+                        is_success &= emit_expr(arg, None, strategy, injector, ctx);
+                    }
+                    ctx.utils_adapter.call(name, injector, ctx.err);
+                    return is_success;
+                }
                 return emit_intrinsic(name.clone(), args, strategy, injector, ctx);
             }
 

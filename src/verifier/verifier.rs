@@ -1197,8 +1197,7 @@ impl<'a> TypeChecker<'a> {
                                 name: fn_name.clone(),
                             }
                         } else {
-                            let (rec_id_opt, _, context) =
-                                self.table.lookup_with_context(fn_name);
+                            let (rec_id_opt, _, context) = self.table.lookup_with_context(fn_name);
                             let Some(rec_id) = rec_id_opt.filter(|id| {
                                 matches!(self.table.get_record(*id), Some(Record::Fn { .. }))
                             }) else {
@@ -1313,7 +1312,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 };
 
-                if matches!(kind, CallKind::Global { .. })
+                if matches!(kind, CallKind::Global { .. } | CallKind::Intrinsic { .. })
                     && annotation_is_static
                     && def != CompilerStatic
                 {

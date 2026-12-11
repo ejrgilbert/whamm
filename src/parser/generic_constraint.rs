@@ -105,7 +105,7 @@ impl GenericConstraint {
             (Int, Float) | (Float, Int) => None,
 
             // Two identical type-classes meet to themselves; anything else is unsatisfiable.
-            (TypeClass(a), TypeClass(b)) => (a == b).then(|| TypeClass(*a)),
+            (TypeClass(a), TypeClass(b)) => (a == b).then_some(TypeClass(a)),
             (TypeClass(_), _) | (_, TypeClass(_)) => None,
 
             // equivalent categories or unhandled lattice changes

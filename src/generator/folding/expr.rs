@@ -6,9 +6,9 @@ use crate::emitter::rewriting::rules::data_segments::{
     get_active_data_len, get_active_data_start, get_page_size_of, mem_id_exists,
 };
 use crate::lang_features::libraries::registry::WasmRegistry;
-use crate::lang_features::type_utils::strings::StringUtils;
+use crate::lang_features::intrinsics::strings::StringUtils;
 use crate::parser::intrinsics::{
-    ActiveDataLen, ActiveDataStart, BytesAddr, BytesLen, Intrinsic, Memid, MemSize, Namespace,
+    ActiveDataLen, ActiveDataStart, BytesAddr, BytesLen, Intrinsic, MemSize, Memid, Namespace,
     PageSize, ReceiverClass, StrAddr, StrContains, StrEndsWith, StrLen, StrStartsWith,
 };
 use crate::parser::types::Definition::User;
@@ -384,7 +384,9 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                                 loc: None,
                             }),
                             args: vec![lhs, rhs],
-                            kind: table.resolve_global_call("strcmp"),
+                            kind: CallKind::Intrinsic {
+                                name: "strcmp".to_string(),
+                            },
                             loc: loc.clone(),
                         };
                     }
@@ -415,7 +417,9 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                                     loc: None,
                                 }),
                                 args: vec![lhs, rhs],
-                                kind: table.resolve_global_call("strcmp"),
+                                kind: CallKind::Intrinsic {
+                                name: "strcmp".to_string(),
+                            },
                                 loc: None,
                             }),
                             done_on: Some(DataType::I32),
@@ -1619,7 +1623,6 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                 }
             }
             CallKind::Intrinsic { name } => {
-                // Catalog builtins are all CompilerStatic: fold (or inline-emit).
                 self.handle_special_fn_call(call, name, args, table, err)
             }
             CallKind::Global { rec_id, .. } => {
@@ -2082,10 +2085,7 @@ static METHOD_FOLDERS: &[&dyn FoldMethod] = &[
     &BytesAddr,
     &BytesLen,
 ];
-fn lookup_method_fold(
-    receiver_ty: &DataType,
-    name: &str,
-) -> Option<&'static dyn FoldMethod> {
+fn lookup_method_fold(receiver_ty: &DataType, name: &str) -> Option<&'static dyn FoldMethod> {
     METHOD_FOLDERS.iter().copied().find(|f| {
         f.name() == name
             && matches!(f.namespace(), Namespace::Method(ReceiverClass::Exact(t)) if &t == receiver_ty)

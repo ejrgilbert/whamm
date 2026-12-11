@@ -1,7 +1,7 @@
 use crate::emitter::memory_allocator::StringAddr;
 use crate::emitter::utils::{emit_expr, EmitCtx};
 use crate::emitter::InjectStrategy;
-use crate::parser::types::{Definition, Expr, Value};
+use crate::parser::types::{CallKind, Definition, Expr, Value};
 use std::collections::HashMap;
 use wirm::ir::id::LocalID;
 use wirm::ir::types::DataType as WirmType;
@@ -107,7 +107,9 @@ impl StringUtils {
         // (str1_addr, str1_len)
         emit_expr(prefix, None, strategy, injector, ctx);
 
-        let strcmp_kind = ctx.resolve_global_call("strcmp");
+        let strcmp_kind = CallKind::Intrinsic {
+            name: "strcmp".to_string(),
+        };
         emit_expr(
             &Expr::Call {
                 fn_target: Box::new(Expr::VarId {
@@ -148,7 +150,9 @@ impl StringUtils {
         // (str1_addr, str1_len)
         emit_expr(suffix, None, strategy, injector, ctx);
 
-        let strcmp_kind = ctx.resolve_global_call("strcmp");
+        let strcmp_kind = CallKind::Intrinsic {
+            name: "strcmp".to_string(),
+        };
         emit_expr(
             &Expr::Call {
                 fn_target: Box::new(Expr::VarId {
@@ -185,7 +189,9 @@ impl StringUtils {
         // (nd_addr, nd_len)
         emit_expr(needle, None, strategy, injector, ctx);
 
-        let strcontains_kind = ctx.resolve_global_call("strcontains");
+        let strcontains_kind = CallKind::Intrinsic {
+            name: "strcontains".to_string(),
+        };
         emit_expr(
             &Expr::Call {
                 fn_target: Box::new(Expr::VarId {

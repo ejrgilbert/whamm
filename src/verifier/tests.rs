@@ -572,8 +572,8 @@ wasm::call:alt /
     let table = verifier::build_symbol_table(&mut ast, &HashMap::default(), &mut err);
     debug!("{:#?}", table);
 
-    let num_scopes = 12;
-    let num_recs = 37;
+    let num_scopes = 10;
+    let num_recs = 31;
     // asserts on very high level table structure
     assert_eq!(num_scopes, table.scopes.len());
 

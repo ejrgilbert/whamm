@@ -7,7 +7,6 @@ use termcolor::Buffer;
 
 use crate::common::error::ErrorGen;
 use crate::common::terminal::{green, grey_italics, magenta, white, yellow};
-use crate::generator::ast::StackReq;
 use crate::parser::generic_constraint::GenericConstraint;
 use crate::parser::provider_handler::{
     get_matches, BoundVar, Event, Package, Probe, Provider, ProviderDef,
@@ -1769,14 +1768,14 @@ pub(crate) fn print_bound_vars(tabs: &mut usize, vars: &[BoundVar], buffer: &mut
     }
 }
 
-pub(crate) fn print_fns(tabs: &mut usize, functions: &[BoundFunction], buffer: &mut Buffer) {
+pub(crate) fn print_fns(tabs: &mut usize, buffer: &mut Buffer) {
     use crate::parser::intrinsics::{self, Namespace, ParamTy, RetTy};
 
     let globals: Vec<_> = intrinsics::intrinsics()
         .iter()
         .filter(|i| matches!(i.namespace(), Namespace::Global))
         .collect();
-    if functions.is_empty() && globals.is_empty() {
+    if globals.is_empty() {
         return;
     }
 
@@ -1786,13 +1785,6 @@ pub(crate) fn print_fns(tabs: &mut usize, functions: &[BoundFunction], buffer: &
         buffer,
     );
     *tabs += 1;
-    // Record-backed builtins (`strcmp`/`strcontains`).
-    for BoundFunction { docs, function, .. } in functions.iter() {
-        green(true, " ".repeat(*tabs * 4).to_string(), buffer);
-        function.print(buffer);
-        green(true, "\n".to_string(), buffer);
-        white(false, format!("{}{docs}\n", " ".repeat((*tabs + 1) * 4)), buffer);
-    }
     // Catalog builtins.
     for intrinsic in globals.iter() {
         let sig = intrinsic.signature();
@@ -1830,90 +1822,15 @@ pub(crate) fn print_fns(tabs: &mut usize, functions: &[BoundFunction], buffer: &
 
 #[derive(Default)]
 pub struct Whamm {
-    pub fns: Vec<BoundFunction>,   // Comp-provided
     pub bound_vars: Vec<BoundVar>, // Comp-provided
-
     pub scripts: Vec<Script>,
 }
 impl Whamm {
     pub fn new() -> Self {
         Whamm {
-            fns: Whamm::get_bound_fns(),
             bound_vars: Whamm::get_bound_vars(),
-
             scripts: vec![],
         }
-    }
-
-    /// The compiler-provided global builtins that are *not* in the intrinsic
-    /// catalog: `strcmp`/`strcontains` are `CompilerDynamic`, emitted as helper
-    /// functions and tracked via `used_bound_fns`, so they keep real `Record::Fn`
-    /// registrations. Every other builtin lives in `parser::intrinsics`.
-    pub(crate) fn get_bound_fns() -> Vec<BoundFunction> {
-        vec![Self::def_strcmp(), Self::def_strcontains()]
-    }
-    fn def_strcontains() -> BoundFunction {
-        let params = vec![
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "str_addr".to_string(),
-                    loc: None,
-                },
-                DataType::Tuple {
-                    ty_info: vec![DataType::I32, DataType::I32],
-                },
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "needle".to_string(),
-                    loc: None,
-                },
-                DataType::Str,
-            ),
-        ];
-        BoundFunction::new(
-            "strcontains".to_string(),
-            "Check if a wasm string contains another wasm string as a substring (better to use string utility str.contains(str)).".to_string(),
-            params,
-            DataType::Boolean,
-            false,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_strcmp() -> BoundFunction {
-        let strcmp_params = vec![
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "str_addr".to_string(),
-                    loc: None,
-                },
-                DataType::Tuple {
-                    ty_info: vec![DataType::I32, DataType::I32],
-                },
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "value".to_string(),
-                    loc: None,
-                },
-                DataType::Str,
-            ),
-        ];
-
-        BoundFunction::new(
-            "strcmp".to_string(),
-            "Compare two wasm strings and return whether they are equivalent.".to_string(),
-            strcmp_params,
-            DataType::Boolean,
-            false,
-            true,
-            StackReq::None,
-        )
     }
 
     pub(crate) fn get_bound_vars() -> Vec<BoundVar> {
@@ -2279,46 +2196,6 @@ fn get_loc(rule_part: &Option<RulePart>) -> Option<Location> {
         }
     }
     None
-}
-
-#[derive(Clone, Debug)]
-pub struct BoundFunction {
-    pub docs: String,
-    pub function: Fn,
-    pub req_args: StackReq,
-}
-impl BoundFunction {
-    pub fn new(
-        name: String,
-        docs: String,
-        params: Vec<(Expr, DataType)>,
-        return_ty: DataType,
-        is_static: bool,
-        runnable_in_report_decl_init: bool,
-        req_args: StackReq,
-    ) -> Self {
-        Self {
-            docs,
-            function: Fn {
-                runnable_in_report_decl_init,
-                def: if is_static {
-                    Definition::CompilerStatic
-                } else {
-                    Definition::CompilerDynamic
-                },
-                name: FnId { name, loc: None },
-                params,
-                results: return_ty,
-                scope_id: 0,
-                body: Block {
-                    stmts: vec![],
-                    results: None,
-                    loc: None,
-                },
-            },
-            req_args,
-        }
-    }
 }
 
 // =====================

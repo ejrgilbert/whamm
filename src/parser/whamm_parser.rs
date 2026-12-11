@@ -53,8 +53,7 @@ pub fn print_info(
 
         // Print the functions
         if print_functions {
-            let functions = Whamm::get_bound_fns();
-            print_fns(&mut tabs, &functions, &mut whamm_buffer);
+            print_fns(&mut tabs, &mut whamm_buffer);
         }
     }
 

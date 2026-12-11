@@ -82,7 +82,7 @@ impl UtilsAdapter {
         self.call(MEM_FREE, func, err)
     }
 
-    fn call<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
+    pub(crate) fn call<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
         &self,
         fname: &str,
         func: &mut T,

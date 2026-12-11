@@ -1204,7 +1204,6 @@ impl<'a, 'ir> VisitingEmitter<'a, 'ir> {
         true
     }
 
-
     // Args are assumed to be already folded by the pre-emit fold pass in InstrGenerator.
     fn handle_special_fn_call(
         &mut self,

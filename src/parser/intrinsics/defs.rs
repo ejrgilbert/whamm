@@ -353,10 +353,70 @@ impl Intrinsic for BytesLen {
     }
 }
 
+/// `strcmp(str_addr: (i32,i32), value: str) -> bool`
+pub struct StrCmp;
+impl Intrinsic for StrCmp {
+    fn name(&self) -> &'static str {
+        "strcmp"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Global
+    }
+    fn signature(&self) -> Signature {
+        str_helper_sig("value")
+    }
+    fn definition(&self) -> Definition {
+        Definition::CompilerDynamic
+    }
+    fn docs(&self) -> &'static str {
+        "Compare two wasm strings and return whether they are equivalent."
+    }
+}
+
+/// `strcontains(str_addr: (i32,i32), needle: str) -> bool`
+pub struct StrContainsFn;
+impl Intrinsic for StrContainsFn {
+    fn name(&self) -> &'static str {
+        "strcontains"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Global
+    }
+    fn signature(&self) -> Signature {
+        str_helper_sig("needle")
+    }
+    fn definition(&self) -> Definition {
+        Definition::CompilerDynamic
+    }
+    fn docs(&self) -> &'static str {
+        "Check if a wasm string contains another wasm string as a substring (better to use string utility str.contains(str))."
+    }
+}
+
 fn u32_param(name: &'static str) -> Param {
     Param {
         name,
         ty: ParamTy::Exact(DataType::U32),
+    }
+}
+
+fn str_helper_sig(arg_name: &'static str) -> Signature {
+    Signature {
+        params: vec![
+            Param {
+                name: "str_addr",
+                ty: ParamTy::Exact(DataType::Tuple {
+                    ty_info: vec![DataType::I32, DataType::I32],
+                }),
+            },
+            Param {
+                name: arg_name,
+                ty: ParamTy::Exact(DataType::Str),
+            },
+        ],
+        ret: RetTy::Fixed(DataType::Boolean),
+        req_args: StackReq::None,
+        runnable_in_report_decl_init: true,
     }
 }
 
