@@ -3,9 +3,7 @@ use crate::common::error::ErrorGen;
 use crate::generator::ast::StackReq;
 use crate::parser::provider_handler::{BoundFunc, BoundVar, Event, Package, Probe, Provider};
 use crate::parser::types as parser_types;
-use crate::parser::types::{
-    BoundFunction, DeclModifiers, Definition, FnId, Global, WhammVisitorMut,
-};
+use crate::parser::types::{DeclModifiers, Definition, FnId, Global, WhammVisitorMut};
 use crate::verifier::builder_visitor::parser_types::Location;
 use crate::verifier::types::{FoldClass, Record, ScopeType, SymbolTable, ValueLiveness};
 use crate::verifier::verifier::{check_duplicate_id, check_duplicate_id_in_curr_scope};
@@ -668,58 +666,6 @@ impl SymbolTableBuilder<'_, '_> {
         }
     }
 
-    fn visit_type_utils(&mut self, for_type: &DataType, funcs: &[BoundFunction]) {
-        let whamm_rec_id = self.curr_whamm.unwrap();
-
-        let mut lib_funcs = HashMap::new();
-        for BoundFunction {
-            function:
-                Fn {
-                    def,
-                    name,
-                    params,
-                    results,
-                    body,
-                    ..
-                },
-            ..
-        } in funcs.iter()
-        {
-            // we only support static util funcs right now
-            assert!(matches!(def, Definition::CompilerStatic));
-            assert!(body.is_empty());
-
-            let fn_name = name.name.to_string();
-            let fn_rec = Record::LibFn {
-                name: fn_name.clone(),
-                params: params.iter().map(|(_, ty)| ty.clone()).collect(),
-                results: vec![results.clone()],
-                def: *def,
-                addr: None,
-                loc: None,
-            };
-
-            // Add fn to library
-            let id = self.table.put(fn_name.clone(), fn_rec);
-            lib_funcs.insert(fn_name.clone(), id);
-        }
-
-        let lib_id = self.table.put(
-            for_type.to_string(),
-            Record::Library {
-                mem_id: Default::default(),
-                fns: lib_funcs,
-            },
-        );
-
-        // add libfuncs rec to Whamm record
-        let Record::Whamm { type_utils, .. } = self.table.get_record_mut(whamm_rec_id).unwrap()
-        else {
-            unreachable!("{} Wrong record type", UNEXPECTED_ERR_MSG);
-        };
-        type_utils.insert(for_type.clone(), lib_id);
-    }
-
     fn visit_container_body(&mut self, container: &mut Group) {
         container.fns.iter_mut().for_each(|f| self.visit_fn(f));
 
@@ -768,31 +714,15 @@ impl WhammVisitorMut<()> for SymbolTableBuilder<'_, '_> {
         let whamm_rec = Record::Whamm {
             fns: vec![],
             globals: vec![],
-            type_utils: HashMap::new(),
             scripts: vec![],
         };
 
         // Add whamm to scope
         let id = self.table.put(name.clone(), whamm_rec);
-
         self.curr_whamm = Some(id);
-
-        // visit fns
-        whamm.fns.iter_mut().for_each(
-            |BoundFunction {
-                 function, req_args, ..
-             }| {
-                self.req_args = req_args.clone();
-                self.visit_fn(function)
-            },
-        );
 
         // visit bound vars
         _ = self.visit_bound_vars(&whamm.bound_vars);
-
-        // visit type utils
-        self.visit_type_utils(&DataType::Str, &whamm.utils_strings);
-        self.visit_type_utils(&DataType::Bytes, &whamm.utils_bytes);
 
         // visit scripts
         whamm

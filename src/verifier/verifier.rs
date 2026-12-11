@@ -2,6 +2,7 @@ use crate::common::error::ErrorGen;
 use crate::common::rule_tracker::RuleTracker;
 use crate::generator::ast::StackReq;
 use crate::parser::generic_constraint::GenericConstraint;
+use crate::parser::intrinsics::{self, ParamTy};
 use crate::parser::provider_handler::{Event, Package, Probe, Provider};
 use crate::parser::types::Definition::{CompilerDynamic, CompilerStatic};
 use crate::parser::types::{
@@ -725,23 +726,54 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn get_type_utils(&self, ty: &DataType) -> Option<&HashMap<String, usize>> {
-        let Record::Whamm { type_utils, .. } = self
-            .table
-            .lookup("whamm")
-            .and_then(|id| self.table.get_record(id))
-            .unwrap()
-        else {
-            unreachable!("{UNEXPECTED_ERR_MSG} Expected Whamm type")
-        };
-        if let Some(utils_rec_id) = type_utils.get(ty) {
-            let Record::Library { fns, .. } = self.table.get_record(*utils_rec_id).unwrap() else {
-                unreachable!("{UNEXPECTED_ERR_MSG} Expected Library type")
-            };
-            Some(fns)
-        } else {
-            None
+    fn check_intrinsic_call(
+        &mut self,
+        intrinsic: &dyn intrinsics::Intrinsic,
+        fn_name: &str,
+        actual_param_tys: &[Option<DataType>],
+        args: &mut [Expr],
+        call_loc: &Option<LineColLocation>,
+    ) -> InferTy {
+        let actual_tys: Vec<DataType> = actual_param_tys.iter().flatten().cloned().collect();
+        let sig = intrinsic.signature();
+        let matches_sig = sig.params.len() == actual_tys.len()
+            && sig
+                .params
+                .iter()
+                .zip(&actual_tys)
+                .all(|(param, a)| param.ty.accepts(a));
+        if !matches_sig {
+            let arg_tys = actual_tys
+                .iter()
+                .map(|t| t.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.err.type_check_error(
+                format!("no matching signature for `{fn_name}` with argument types ({arg_tys})"),
+                call_loc,
+            );
+            return InferTy::Known(sig.ret.resolve());
         }
+        // Coerce each `Exact` param's arg via the shared cast helper.
+        for (i, param) in sig.params.iter().enumerate() {
+            if let ParamTy::Exact(expected) = &param.ty {
+                if let Some(Some(actual)) = actual_param_tys.get(i) {
+                    if expected != actual {
+                        let arg = args.get_mut(i).unwrap();
+                        let arg_loc = arg.loc().clone().unwrap();
+                        attempt_implicit_cast(
+                            arg,
+                            expected,
+                            actual,
+                            &Some(arg_loc.line_col),
+                            "value",
+                            self.err,
+                        );
+                    }
+                }
+            }
+        }
+        InferTy::Known(sig.ret.resolve())
     }
 
     fn visit_expr_impl(&mut self, expr: &mut Expr, cast_to: Option<&DataType>) -> InferTy {
@@ -1137,22 +1169,14 @@ impl<'a> TypeChecker<'a> {
                                 // Receiver of a type-util method (e.g. `s.len()`).
                                 // Check if called in an invalid var init context.
                                 self.reject_probe_local_read_in_persistent_init(&obj_name, loc);
-                                let Some(fns) = self.get_type_utils(&ty) else {
+                                if intrinsics::lookup_method(&ty, fn_name).is_none() {
                                     self.err.type_check_error(
                                         "Could not find function for the invocation".to_string(),
                                         &loc.clone().map(|l| l.line_col),
                                     );
                                     return InferTy::Error;
-                                };
-                                let Some(rec_id) = fns.get(fn_name).copied() else {
-                                    self.err.type_check_error(
-                                        "Could not find function for the invocation".to_string(),
-                                        &loc.clone().map(|l| l.line_col),
-                                    );
-                                    return InferTy::Error;
-                                };
+                                }
                                 CallKind::TypeUtil {
-                                    rec_id,
                                     receiver_var: obj_name,
                                     receiver_ty: ty,
                                     receiver_def: var_def,
@@ -1168,94 +1192,129 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     None => {
-                        let (rec_id_opt, _, context) = self.table.lookup_with_context(fn_name);
-                        let Some(rec_id) = rec_id_opt.filter(|id| {
-                            matches!(self.table.get_record(*id), Some(Record::Fn { .. }))
-                        }) else {
-                            self.err.type_check_error(
-                                format!("No function named `{fn_name}` is in scope"),
-                                &loc.clone().map(|l| l.line_col),
-                            );
-                            return InferTy::Error;
-                        };
-                        CallKind::Global { rec_id, context }
+                        if intrinsics::lookup_global(fn_name).is_some() {
+                            CallKind::Intrinsic {
+                                name: fn_name.clone(),
+                            }
+                        } else {
+                            let (rec_id_opt, _, context) = self.table.lookup_with_context(fn_name);
+                            let Some(rec_id) = rec_id_opt.filter(|id| {
+                                matches!(self.table.get_record(*id), Some(Record::Fn { .. }))
+                            }) else {
+                                self.err.type_check_error(
+                                    format!("No function named `{fn_name}` is in scope"),
+                                    &loc.clone().map(|l| l.line_col),
+                                );
+                                return InferTy::Error;
+                            };
+                            CallKind::Global { rec_id, context }
+                        }
                     }
                 };
 
-                let rec_id = match &resolved_kind {
-                    CallKind::Global { rec_id, .. }
-                    | CallKind::Lib { rec_id, .. }
-                    | CallKind::TypeUtil { rec_id, .. } => *rec_id,
-                    CallKind::Pending { .. } => {
-                        unreachable!("verifier produces only resolved kinds")
+                let intrinsic: Option<&'static dyn intrinsics::Intrinsic> = match &resolved_kind {
+                    CallKind::Intrinsic { name } => intrinsics::lookup_global(name),
+                    CallKind::TypeUtil { receiver_ty, .. } => {
+                        intrinsics::lookup_method(receiver_ty, fn_name)
                     }
+                    _ => None,
                 };
                 *kind = resolved_kind;
-                let Some(rec) = self.table.get_record(rec_id) else {
-                    return InferTy::Error;
-                };
 
-                let (params, ret_ty, def, runnable_in_report_decl_init, loc) = match rec {
-                    Record::Fn {
+                let (params, ret_ty, def, runnable_in_report_decl_init, loc): (
+                    Vec<Option<DataType>>,
+                    InferTy,
+                    Definition,
+                    bool,
+                    Option<Location>,
+                ) = if let Some(intrinsic) = intrinsic {
+                    let sig = intrinsic.signature();
+                    let params = sig
+                        .params
+                        .iter()
+                        .map(|p| match &p.ty {
+                            ParamTy::Exact(t) => Some(t.clone()),
+                            ParamTy::Constrained(_) => None,
+                        })
+                        .collect();
+                    (
                         params,
-                        ret_ty,
-                        runnable_in_report_decl_init,
-                        def,
-                        loc,
-                        ..
-                    } => {
-                        // look up param
-                        let mut expected_param_tys = vec![];
-                        for param in params {
-                            if let Some(Record::Var { ty, .. }) = self.table.get_record(*param) {
-                                // check if it matches actual param
-                                expected_param_tys.push(Some(ty.clone()));
-                            }
-                        }
-                        (
-                            expected_param_tys,
-                            InferTy::Known(ret_ty.clone()),
+                        InferTy::Known(sig.ret.resolve()),
+                        intrinsic.definition(),
+                        sig.runnable_in_report_decl_init,
+                        None,
+                    )
+                } else {
+                    let rec_id = match kind {
+                        CallKind::Global { rec_id, .. } | CallKind::Lib { rec_id, .. } => *rec_id,
+                        _ => unreachable!("record-backed call expected here"),
+                    };
+                    let Some(rec) = self.table.get_record(rec_id) else {
+                        return InferTy::Error;
+                    };
+                    match rec {
+                        Record::Fn {
+                            params,
+                            ret_ty,
+                            runnable_in_report_decl_init,
                             def,
-                            *runnable_in_report_decl_init,
                             loc,
-                        )
-                    }
-                    Record::LibFn {
-                        name,
-                        params,
-                        results,
-                        def,
-                        loc,
-                        ..
-                    } => {
-                        let ret_ty = if results.len() > 1 {
-                            let qualifier = kind.obj_prefix().unwrap_or("<unknown>");
-                            self.err.type_check_error(
-                                format!(
-                                    "library functions with multiple return values are not supported: {qualifier}.{name}"
-                                ),
-                                &loc.clone().map(|l| l.line_col),
-                            );
-                            InferTy::Error
-                        } else if results.is_empty() {
-                            InferTy::Known(DataType::empty_tuple())
-                        } else {
-                            InferTy::Known(results.first().unwrap().clone())
-                        };
-                        let mut expected_param_tys = vec![];
-                        for param in params.iter() {
-                            expected_param_tys.push(Some(param.clone()));
+                            ..
+                        } => {
+                            // look up param
+                            let mut expected_param_tys = vec![];
+                            for param in params {
+                                if let Some(Record::Var { ty, .. }) = self.table.get_record(*param)
+                                {
+                                    // check if it matches actual param
+                                    expected_param_tys.push(Some(ty.clone()));
+                                }
+                            }
+                            (
+                                expected_param_tys,
+                                InferTy::Known(ret_ty.clone()),
+                                *def,
+                                *runnable_in_report_decl_init,
+                                loc.clone(),
+                            )
                         }
-                        (expected_param_tys, ret_ty, def, true, loc)
-                    }
-                    other => {
-                        panic!("Got unexpected record type: {:?}", other)
+                        Record::LibFn {
+                            name,
+                            params,
+                            results,
+                            def,
+                            loc,
+                            ..
+                        } => {
+                            let ret_ty = if results.len() > 1 {
+                                let qualifier = kind.obj_prefix().unwrap_or("<unknown>");
+                                self.err.type_check_error(
+                                    format!(
+                                        "library functions with multiple return values are not supported: {qualifier}.{name}"
+                                    ),
+                                    &loc.clone().map(|l| l.line_col),
+                                );
+                                InferTy::Error
+                            } else if results.is_empty() {
+                                InferTy::Known(DataType::empty_tuple())
+                            } else {
+                                InferTy::Known(results.first().unwrap().clone())
+                            };
+                            let mut expected_param_tys = vec![];
+                            for param in params.iter() {
+                                expected_param_tys.push(Some(param.clone()));
+                            }
+                            (expected_param_tys, ret_ty, *def, true, loc.clone())
+                        }
+                        other => {
+                            panic!("Got unexpected record type: {:?}", other)
+                        }
                     }
                 };
 
-                if matches!(kind, CallKind::Global { .. })
+                if matches!(kind, CallKind::Global { .. } | CallKind::Intrinsic { .. })
                     && annotation_is_static
-                    && *def != CompilerStatic
+                    && def != CompilerStatic
                 {
                     self.err.type_check_error(
                         format!(
@@ -1267,7 +1326,7 @@ impl<'a> TypeChecker<'a> {
 
                 if matches!(kind, CallKind::Global { .. })
                     && self.in_script_global
-                    && !(*def == CompilerDynamic || *def == CompilerStatic)
+                    && !(def == CompilerDynamic || def == CompilerStatic)
                 {
                     //check if in global state and if is_comp_defined is false --> not allowed if both are the case
                     self.err.type_check_error(
@@ -1286,7 +1345,7 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
 
-                if *def != Definition::User && params.len() != actual_param_tys.len() {
+                if def != Definition::User && params.len() != actual_param_tys.len() {
                     let noun = if params.len() == 1 {
                         "argument"
                     } else {
@@ -1303,17 +1362,20 @@ impl<'a> TypeChecker<'a> {
                     return ret_ty.clone();
                 }
 
+                // check against the intrinsic's signature
+                if let Some(intrinsic) = intrinsic {
+                    return self.check_intrinsic_call(
+                        intrinsic,
+                        fn_name,
+                        &actual_param_tys,
+                        args,
+                        &call_loc,
+                    );
+                }
+
                 for (i, (expected, actual)) in
                     params.iter().zip(actual_param_tys.iter()).enumerate()
                 {
-                    if fn_name == "memid"
-                        && matches!(
-                            actual,
-                            Some(DataType::Lib | DataType::Str | DataType::Bytes)
-                        )
-                    {
-                        continue;
-                    }
                     match (expected, actual) {
                         (Some(expected), Some(actual)) => {
                             // if actual is a tuple, it's not structurally equal

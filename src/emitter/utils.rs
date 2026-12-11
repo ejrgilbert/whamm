@@ -1,14 +1,15 @@
 #![allow(clippy::too_many_arguments)]
 use crate::common::error::ErrorGen;
 use crate::common::instr::whamm_inserted_name;
+use crate::emitter::intrinsics::{emit_intrinsic, handle_type_utils_call};
 use crate::emitter::locals_tracker::LocalsTracker;
-use crate::emitter::memory_allocator::{EmitMode, MemoryAllocator, PtrSource};
+use crate::emitter::memory_allocator::MemoryAllocator;
 use crate::emitter::tag_handler::get_tag_for;
 use crate::emitter::InjectStrategy;
 use crate::generator::ast::Probe;
 use crate::lang_features::libraries::core::maps::map_adapter::{MapLibAdapter, MAP_LIB_MEM_OFFSET};
 use crate::lang_features::libraries::core::utils::utils_adapter::UtilsAdapter;
-use crate::lang_features::type_utils::strings::StringUtils;
+use crate::parser::intrinsics;
 use crate::parser::types::{
     BinOp, Block, CallKind, DataType, Definition, Expr, Location, NumLit, Statement, UnOp, Value,
 };
@@ -16,12 +17,11 @@ use crate::verifier::types::{
     line_col_from_loc, FoldClass, Record, SymbolTable, ValueLiveness, VarAddr,
 };
 use wirm::ir::function::FunctionBuilder;
-use wirm::ir::id::{FunctionID, GlobalID, LocalID, MemoryID};
+use wirm::ir::id::{FunctionID, GlobalID, LocalID};
 use wirm::ir::module::module_types::{AbstractHeapType, HeapType};
 use wirm::ir::types::{BlockType, DataType as WirmType, InitExpr, Value as WirmValue};
 use wirm::module_builder::AddLocal;
 use wirm::opcode::{MacroOpcode, Opcode};
-use wirm::wasmparser::{MemArg, MemArgTarget};
 use wirm::{InitInstr, Module};
 // ==================================================================
 // ================ Emitter Helper Functions ========================
@@ -34,14 +34,14 @@ use wirm::{InitInstr, Module};
 // ==================================================================
 
 pub struct EmitCtx<'a> {
-    table: &'a mut SymbolTable,
+    pub(crate) table: &'a mut SymbolTable,
     pub(crate) mem_allocator: &'a MemoryAllocator,
     pub(crate) locals_tracker: &'a mut LocalsTracker,
     in_map_op: bool,
     utils_adapter: &'a mut UtilsAdapter,
     map_lib_adapter: &'a mut MapLibAdapter,
-    err_msg: String,
-    err: &'a mut ErrorGen,
+    pub(crate) err_msg: String,
+    pub(crate) err: &'a mut ErrorGen,
 }
 impl<'a> EmitCtx<'a> {
     pub fn new(
@@ -63,13 +63,6 @@ impl<'a> EmitCtx<'a> {
             err_msg: err_msg.to_string(),
             err,
         }
-    }
-
-    /// Resolve a known-builtin function name to a `CallKind::Global`. Used by
-    /// emit-time call synthesizers (e.g. string utilities) that bypass the
-    /// verifier's resolution path.
-    pub(crate) fn resolve_global_call(&self, fn_name: &str) -> CallKind {
-        self.table.resolve_global_call(fn_name)
     }
 }
 
@@ -100,7 +93,7 @@ pub fn emit_body<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 }
 
 /// A `Statement::Expr` whose expression is a call to a CompilerStatic
-/// global function. Those get inlined via `handle_special_fn_call` rather
+/// global function. Those get inlined via `emit_intrinsic` rather
 /// than emitted as a normal `call` instruction. The follow-up emission
 /// (drop the synthesized return value, etc.) varies by caller.
 pub(crate) struct CompilerStaticStmtCall<'a> {
@@ -121,7 +114,7 @@ pub(crate) fn as_compiler_static_stmt_call<'a>(
             Expr::Call {
                 fn_target,
                 args,
-                kind: CallKind::Global { rec_id, .. },
+                kind,
                 ..
             },
         ..
@@ -133,13 +126,29 @@ pub(crate) fn as_compiler_static_stmt_call<'a>(
         Expr::VarId { name, .. } => name.clone(),
         _ => return None,
     };
-    let Record::Fn { def, ret_ty, .. } = table.get_record(*rec_id)? else {
-        unreachable!("CallKind::Global resolved to non-Fn record");
+    let ret_ty = match kind {
+        CallKind::Intrinsic { name } => {
+            let intr = intrinsics::lookup_global(name)?;
+            if !matches!(intr.definition(), Definition::CompilerStatic) {
+                return None;
+            }
+            intr.signature().ret.resolve()
+        }
+        CallKind::Global { rec_id, .. } => {
+            let Record::Fn { def, ret_ty, .. } = table.get_record(*rec_id)? else {
+                unreachable!("CallKind::Global resolved to non-Fn record");
+            };
+            if !matches!(def, Definition::CompilerStatic) {
+                return None;
+            }
+            ret_ty.clone()
+        }
+        _ => return None,
     };
-    matches!(def, Definition::CompilerStatic).then(|| CompilerStaticStmtCall {
+    Some(CompilerStaticStmtCall {
         fn_name,
         args,
-        ret_ty: ret_ty.clone(),
+        ret_ty,
     })
 }
 
@@ -151,7 +160,7 @@ pub fn emit_stmt<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 ) -> bool {
     // Probe bodies are pre-folded by FoldPass (dead-branch elimination).
     if let Some(call) = as_compiler_static_stmt_call(stmt, ctx.table) {
-        let res = handle_special_fn_call(call.fn_name, call.args, strategy, injector, ctx);
+        let res = emit_intrinsic(call.fn_name, call.args, strategy, injector, ctx);
         drop_results(&call.ret_ty, injector);
         return res;
     }
@@ -166,252 +175,6 @@ pub(crate) fn drop_results<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
     for _ in 0..results.len() {
         injector.drop();
     }
-}
-
-fn handle_special_fn_call<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    target_fn_name: String,
-    args: &[Expr],
-    strategy: InjectStrategy,
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    match target_fn_name.as_str() {
-        "dup_at" | "alt_call_by_name" | "alt_call_by_id" | "drop_args" => {
-            unreachable!("static function call should already be handled: {target_fn_name}")
-        }
-        "active_data_start" | "active_data_len" | "page_size"
-            if matches!(strategy, InjectStrategy::Wei) =>
-        {
-            unimplemented!("`{target_fn_name}` is not yet supported under `wei`")
-        }
-        "active_data_start" | "active_data_len" => {
-            unreachable!(
-                "{target_fn_name} should have been folded to a u32 constant by ExprFolder \
-                 during the pre-emit fold pass"
-            )
-        }
-        "memcpy" => handle_memcpy(args, strategy, injector, ctx),
-        "mem_size" => handle_mem_size(args, injector, ctx),
-        "write_str" => handle_write_str(args, strategy, injector, ctx),
-        "read_str" => handle_read_str(args, strategy, injector, ctx),
-        "resolve_funcref" => handle_resolve_funcref(args, strategy, injector, ctx),
-        _ => {
-            unreachable!(
-                "{} Could not find handler for static function with name: {}",
-                ctx.err_msg, target_fn_name
-            );
-        }
-    }
-}
-
-fn handle_memcpy<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    args: &[Expr],
-    strategy: InjectStrategy,
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    // usage: `memcpy(src_mem: u32, src_ptr: u32, dst_mem: u32, dst_ptr: u32, len: u32) -> ()`
-    let src_mem = args[0]
-        .get_primitive_u32()
-        .unwrap_or_else(|| unreachable!());
-    let dst_mem = args[2]
-        .get_primitive_u32()
-        .unwrap_or_else(|| unreachable!());
-
-    let src_ptr = args[1].clone();
-    let dst_ptr = args[3].clone();
-    let src_len = args[4].clone();
-
-    ctx.mem_allocator.mem_cpy(
-        src_mem,
-        &mut PtrSource::Expr(src_ptr),
-        &mut PtrSource::Expr(src_len),
-        dst_mem,
-        &mut PtrSource::Expr(dst_ptr),
-        EmitMode::WithCtx { ctx, strategy },
-        injector,
-    );
-    true
-}
-
-fn handle_mem_size<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    args: &[Expr],
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    let Some(target_mem) = args[0].get_primitive_u32() else {
-        ctx.err.add_internal_error(
-            "mem_size reached emit with a non-constant memory index",
-            args[0].loc(),
-        );
-        return false;
-    };
-
-    injector.memory_size(MemoryID(target_mem));
-    true
-}
-
-fn handle_resolve_funcref<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    args: &[Expr],
-    strategy: InjectStrategy,
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    // args: (target_funcref: funcref, table_entry_idx: i32)
-    // Emit the funcref argument (for side effects), then drop it.
-    let mut is_success = emit_expr(args.first().unwrap(), None, strategy, injector, ctx);
-    injector.drop();
-
-    // Emit the table_entry_idx argument — this puts the entry index on the stack.
-    is_success &= emit_expr(args.get(1).unwrap(), None, strategy, injector, ctx);
-
-    let mem_id = ctx.mem_allocator.mem_id;
-
-    // Look up the shadow base offset and shadow size (set by derive_target_funcref
-    // for this call_indirect's table).
-    let base_offset = match ctx.table.lookup_var("__funcref_lookup_base", false) {
-        Some(Record::Var {
-            value:
-                Some(Value::Number {
-                    val: NumLit::U32 { val },
-                    ..
-                }),
-            ..
-        }) => *val,
-        _ => {
-            ctx.err.add_instr_error(
-                "resolve_funcref: funcref shadow table not initialized. \
-                 This function can only be used in call_indirect/return_call_indirect probes.",
-            );
-            return false;
-        }
-    };
-    let shadow_size = match ctx.table.lookup_var("__funcref_shadow_size", false) {
-        Some(Record::Var {
-            value:
-                Some(Value::Number {
-                    val: NumLit::U32 { val },
-                    ..
-                }),
-            ..
-        }) => *val,
-        _ => {
-            ctx.err
-                .add_instr_error("resolve_funcref: funcref shadow size not initialized.");
-            return false;
-        }
-    };
-
-    // Bounds-check, then read. Emit roughly:
-    //   local.tee $idx
-    //   i32.const shadow_size
-    //   i32.lt_u
-    //   if (result i32)
-    //     local.get $idx
-    //     i32.const 4
-    //     i32.mul
-    //     i32.const base_offset
-    //     i32.add
-    //     i32.load (mem)
-    //   else
-    //     i32.const -1
-    //   end
-    //
-    // Out-of-bounds resolves to -1, matching the "observable approximation"
-    // contract (e.g. when `table.grow` extends the table past our shadow).
-    let idx_local = injector.add_local(WirmType::I32);
-    injector.local_tee(idx_local);
-    injector.i32_const(shadow_size as i32);
-    injector.i32_lt_u();
-    injector.if_stmt(BlockType::Type(WirmType::I32));
-    injector.local_get(idx_local);
-    injector.i32_const(4);
-    injector.i32_mul();
-    injector.u32_const(base_offset);
-    injector.i32_add();
-    injector.i32_load(MemArg {
-        align: 2,
-        max_align: 0,
-        offset: 0,
-        target: MemArgTarget::Memory(mem_id),
-        ordering: None,
-    });
-    injector.else_stmt();
-    injector.i32_const(crate::emitter::rewriting::visiting_emitter::UNKNOWN_FID);
-    injector.end();
-
-    is_success
-}
-
-fn handle_write_str<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    args: &[Expr],
-    strategy: InjectStrategy,
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    // usage: `write_str(target_mem: u32, ptr: i32, s: str) -> ()`
-    let target_mem = args[0]
-        .get_primitive_u32()
-        .unwrap_or_else(|| unreachable!());
-
-    // handle the string parameter
-    emit_expr(&args[2], None, strategy, injector, ctx);
-    let str_len = LocalID(ctx.locals_tracker.use_local(WirmType::I32, injector));
-    injector.local_set(str_len);
-    let str_ptr = LocalID(ctx.locals_tracker.use_local(WirmType::I32, injector));
-    injector.local_set(str_ptr);
-    let dst_ptr = args[1].clone();
-
-    ctx.mem_allocator.mem_cpy(
-        ctx.mem_allocator.mem_id,
-        &mut PtrSource::Local(str_ptr),
-        &mut PtrSource::Local(str_len),
-        target_mem,
-        &mut PtrSource::Expr(dst_ptr),
-        EmitMode::WithCtx { ctx, strategy },
-        injector,
-    );
-    true
-}
-
-fn handle_read_str<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    args: &[Expr],
-    strategy: InjectStrategy,
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    // usage: `read_str(src_mem: u32, ptr: i32, l: u32) -> ()`
-    let src_mem = args[0]
-        .get_primitive_u32()
-        .unwrap_or_else(|| unreachable!());
-
-    let str_ptr = LocalID(ctx.locals_tracker.use_local(WirmType::I32, injector));
-    emit_expr(&args[1], None, strategy, injector, ctx);
-    injector.local_set(str_ptr);
-
-    let str_len = LocalID(ctx.locals_tracker.use_local(WirmType::I32, injector));
-    emit_expr(&args[2], None, strategy, injector, ctx);
-    injector.local_set(str_len);
-
-    let dst_ptr = ctx.mem_allocator.mem_tracker_global;
-    ctx.mem_allocator.copy_to_mem_global_ptr(
-        src_mem,
-        str_ptr,
-        str_len,
-        ctx.mem_allocator.mem_id,
-        dst_ptr,
-        EmitMode::WithCtx { ctx, strategy },
-        injector,
-    );
-
-    // return the string's (ptr, len)
-    injector
-        .global_get(dst_ptr)
-        .local_get(str_len)
-        .i32_sub()
-        .local_get(str_len);
-
-    true
 }
 
 fn emit_stmt_inner<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
@@ -467,23 +230,40 @@ fn emit_stmt_inner<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 }
 
 fn get_ret_tys_for(expr: &Expr, ctx: &mut EmitCtx) -> Vec<DataType> {
-    match expr {
-        Expr::Call { kind, .. } => match kind {
-            CallKind::Lib { rec_id, .. } | CallKind::TypeUtil { rec_id, .. } => {
-                let Some(Record::LibFn { results, .. }) = ctx.table.get_record(*rec_id) else {
-                    unreachable!("CallKind::Lib/TypeUtil resolved to non-LibFn record");
-                };
-                results.clone()
+    let Expr::Call {
+        kind, fn_target, ..
+    } = expr
+    else {
+        return vec![DataType::empty_tuple()];
+    };
+    let fn_name = match fn_target.as_ref() {
+        Expr::VarId { name, .. } => name.as_str(),
+        _ => "",
+    };
+    match kind {
+        CallKind::Lib { rec_id, .. } => {
+            let Some(Record::LibFn { results, .. }) = ctx.table.get_record(*rec_id) else {
+                unreachable!("CallKind::Lib resolved to non-LibFn record");
+            };
+            results.clone()
+        }
+        CallKind::TypeUtil { receiver_ty, .. } => {
+            match intrinsics::lookup_method(receiver_ty, fn_name) {
+                Some(i) => vec![i.signature().ret.resolve()],
+                None => unreachable!("CallKind::TypeUtil resolved to unknown method `{fn_name}`"),
             }
-            CallKind::Global { rec_id, .. } => {
-                let Some(Record::Fn { ret_ty, .. }) = ctx.table.get_record(*rec_id) else {
-                    unreachable!("CallKind::Global resolved to non-Fn record");
-                };
-                vec![ret_ty.clone()]
-            }
-            CallKind::Pending { .. } => unreachable!("unresolved call reached emission"),
+        }
+        CallKind::Intrinsic { name } => match intrinsics::lookup_global(name) {
+            Some(i) => vec![i.signature().ret.resolve()],
+            None => unreachable!("CallKind::Intrinsic resolved to unknown builtin `{name}`"),
         },
-        _ => vec![DataType::empty_tuple()],
+        CallKind::Global { rec_id, .. } => {
+            let Some(Record::Fn { ret_ty, .. }) = ctx.table.get_record(*rec_id) else {
+                unreachable!("CallKind::Global resolved to non-Fn record");
+            };
+            vec![ret_ty.clone()]
+        }
+        CallKind::Pending { .. } => unreachable!("unresolved call reached emission"),
     }
 }
 
@@ -1253,6 +1033,22 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
                 );
             }
 
+            if let CallKind::Intrinsic { name } = kind {
+                let def = intrinsics::lookup_global(name)
+                    .map(|i| i.definition())
+                    .unwrap_or(Definition::CompilerStatic);
+                if matches!(def, Definition::CompilerDynamic) {
+                    // push args then call the registered FID for this intrinsic
+                    let mut is_success = true;
+                    for arg in args.iter() {
+                        is_success &= emit_expr(arg, None, strategy, injector, ctx);
+                    }
+                    ctx.utils_adapter.call(name, injector, ctx.err);
+                    return is_success;
+                }
+                return emit_intrinsic(name.clone(), args, strategy, injector, ctx);
+            }
+
             // For everything else, look up the addr from the resolved record.
             // CompilerStatic global calls have their own special-emission path.
             let addr = match kind {
@@ -1267,7 +1063,7 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
                         unreachable!("CallKind::Global resolved to non-Fn record");
                     };
                     if matches!(def, Definition::CompilerStatic) {
-                        return handle_special_fn_call(fn_name, args, strategy, injector, ctx);
+                        return emit_intrinsic(fn_name, args, strategy, injector, ctx);
                     }
                     *addr
                 }
@@ -1283,7 +1079,9 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
                     );
                     return false;
                 }
-                CallKind::TypeUtil { .. } => unreachable!("handled above"),
+                CallKind::TypeUtil { .. } | CallKind::Intrinsic { .. } => {
+                    unreachable!("handled above")
+                }
             };
 
             // Emit args. Args carry their own CallKind, so there's no ambient
@@ -1377,90 +1175,6 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
         Expr::Primitive { val, .. } => emit_value(val, idx, strategy, injector, ctx),
         Expr::MapGet { .. } => emit_map_get(expr, strategy, injector, ctx),
         Expr::TupleGet { .. } => emit_tuple_get(expr, injector, ctx),
-    }
-}
-
-fn handle_type_utils_call<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    target_var_name: &str,
-    target_var_ty: &DataType,
-    target_var_def: Definition,
-    target_fn_name: String,
-    args: &[Expr],
-    strategy: InjectStrategy,
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    match target_var_ty {
-        DataType::Str => handle_type_utils_string(
-            target_var_name,
-            target_var_def,
-            target_fn_name,
-            args,
-            strategy,
-            injector,
-            ctx,
-        ),
-        DataType::Bytes => handle_type_utils_bytes(
-            target_var_name,
-            target_var_def,
-            target_fn_name,
-            strategy,
-            injector,
-            ctx,
-        ),
-        _ => unreachable!("unhandled type utils variant: {:?}", target_var_ty),
-    }
-}
-fn handle_type_utils_bytes<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    target_var_name: &str,
-    target_var_def: Definition,
-    target_fn_name: String,
-    strategy: InjectStrategy,
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    let target = Expr::VarId {
-        name: target_var_name.to_string(),
-        definition: target_var_def,
-        loc: None,
-    };
-    match target_fn_name.as_str() {
-        "addr" => StringUtils::addr_of(&target, strategy, injector, ctx),
-        "len" => StringUtils::len_dynamic(&target, strategy, injector, ctx),
-        _ => {
-            unreachable!(
-                "{} Could not find handler for bytes utility function with name: {}",
-                ctx.err_msg, target_fn_name
-            );
-        }
-    }
-}
-fn handle_type_utils_string<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
-    target_var_name: &str,
-    target_var_def: Definition,
-    target_fn_name: String,
-    args: &[Expr],
-    strategy: InjectStrategy,
-    injector: &mut T,
-    ctx: &mut EmitCtx,
-) -> bool {
-    let target = Expr::VarId {
-        name: target_var_name.to_string(),
-        definition: target_var_def,
-        loc: None,
-    };
-    match target_fn_name.as_str() {
-        "addr" => StringUtils::addr_of(&target, strategy, injector, ctx),
-        "len" => StringUtils::len_dynamic(&target, strategy, injector, ctx),
-        "starts_with" => StringUtils::starts_with_dynamic(&target, args, strategy, injector, ctx),
-        "ends_with" => StringUtils::ends_with_dynamic(&target, args, strategy, injector, ctx),
-        "contains" => StringUtils::contains_dynamic(&target, args, strategy, injector, ctx),
-        _ => {
-            unreachable!(
-                "{} Could not find handler for static function with name: {}",
-                ctx.err_msg, target_fn_name
-            );
-        }
     }
 }
 

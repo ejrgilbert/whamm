@@ -35,7 +35,7 @@ impl WeiGenerator<'_, '_, '_> {
     pub fn run(
         &mut self,
         mut ast: Vec<Script>,
-        used_bound_funcs: HashSet<(String, String)>,
+        used_bound_funcs: HashSet<&'static str>,
         used_report_dts: HashSet<DataType>,
         strings_to_emit: Vec<String>,
         has_probe_state_init: bool,
@@ -405,7 +405,7 @@ impl GeneratingVisitor for WeiGenerator<'_, '_, '_> {
     }
 
     fn emit_func(&mut self, f: &mut crate::parser::types::Fn) -> Option<FunctionID> {
-        self.emitter.emit_fn("TODO", f)
+        self.emitter.emit_fn(f)
     }
 
     fn emit_global(

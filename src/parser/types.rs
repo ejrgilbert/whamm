@@ -7,7 +7,6 @@ use termcolor::Buffer;
 
 use crate::common::error::ErrorGen;
 use crate::common::terminal::{green, grey_italics, magenta, white, yellow};
-use crate::generator::ast::StackReq;
 use crate::parser::generic_constraint::GenericConstraint;
 use crate::parser::provider_handler::{
     get_matches, BoundVar, Event, Package, Probe, Provider, ProviderDef,
@@ -1357,19 +1356,9 @@ impl TryFrom<&str> for Annotation {
 }
 
 /// Dispatch information for a function-call expression.
-///
-/// Populated by the parser as `Pending` (carrying the syntactic obj-receiver
-/// and annotation), then resolved by the verifier into one of the concrete
-/// variants. Downstream passes match on this discriminant directly instead
-/// of consulting ambient state — eliminating the bug class behind issue #305
-/// where a nested call inside `obj.foo(bar(...))` would resolve `bar`
-/// against `obj`'s namespace.
 #[derive(Clone, Debug)]
 pub enum CallKind {
-    /// Parser default — the verifier has not yet visited this Call. Carries
-    /// the syntactic context the verifier needs to resolve dispatch:
-    /// the obj receiver from `obj.method(...)` syntax, and any `@static` /
-    /// `@init` annotation from `@static obj.method(...)` etc.
+    /// Parser default. The verifier then populates this with how to dispatch
     Pending {
         obj_receiver: Option<String>,
         annotation: Option<Annotation>,
@@ -1378,6 +1367,8 @@ pub enum CallKind {
     /// scope-context string returned by `lookup_with_context` and is used by
     /// the metadata collector for bound-fn emission tracking.
     Global { rec_id: usize, context: String },
+    /// A call to a compiler-defined global builtin
+    Intrinsic { name: String },
     /// A library function call: `lib.foo(...)` where `lib` is a `use`d
     /// library or `whamm_core`. Carries the parser-supplied annotation
     /// (`@static` / `@init`) so downstream passes don't need to look it up.
@@ -1387,9 +1378,7 @@ pub enum CallKind {
         annotation: Option<Annotation>,
     },
     /// A type-utility method call on a value receiver: `var.method(...)`
-    /// where `var`'s type carries bound methods (e.g. `str.contains`).
     TypeUtil {
-        rec_id: usize,
         receiver_var: String,
         receiver_ty: DataType,
         receiver_def: Definition,
@@ -1423,7 +1412,8 @@ impl CallKind {
             Self::Pending {
                 obj_receiver: None, ..
             }
-            | Self::Global { .. } => None,
+            | Self::Global { .. }
+            | Self::Intrinsic { .. } => None,
         }
     }
 }
@@ -1778,361 +1768,69 @@ pub(crate) fn print_bound_vars(tabs: &mut usize, vars: &[BoundVar], buffer: &mut
     }
 }
 
-pub(crate) fn print_fns(tabs: &mut usize, functions: &[BoundFunction], buffer: &mut Buffer) {
-    if !functions.is_empty() {
-        white(
+pub(crate) fn print_fns(tabs: &mut usize, buffer: &mut Buffer) {
+    use crate::parser::intrinsics::{self, Namespace, ParamTy, RetTy};
+
+    let globals: Vec<_> = intrinsics::intrinsics()
+        .iter()
+        .filter(|i| matches!(i.namespace(), Namespace::Global))
+        .collect();
+    if globals.is_empty() {
+        return;
+    }
+
+    white(
+        true,
+        format!("{}FUNCTIONS:\n", " ".repeat(*tabs * 4)),
+        buffer,
+    );
+    *tabs += 1;
+    // Catalog builtins.
+    for intrinsic in globals.iter() {
+        let sig = intrinsic.signature();
+        let params = sig
+            .params
+            .iter()
+            .map(|p| {
+                let ty = match &p.ty {
+                    ParamTy::Exact(ty) => ty.to_string(),
+                    ParamTy::Constrained(c) => c.to_string(),
+                };
+                format!("{}: {ty}", p.name)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let RetTy::Fixed(ret) = &sig.ret;
+        green(
             true,
-            format!("{}FUNCTIONS:\n", " ".repeat(*tabs * 4)),
+            format!(
+                "{}{}({params}) -> {ret}\n",
+                " ".repeat(*tabs * 4),
+                intrinsic.name()
+            ),
             buffer,
         );
-        *tabs += 1;
-        for BoundFunction { docs, function, .. } in functions.iter() {
-            green(true, " ".repeat(*tabs * 4).to_string(), buffer);
-            function.print(buffer);
-            green(true, "\n".to_string(), buffer);
-            *tabs += 1;
-            white(
-                false,
-                format!("{}{}\n", " ".repeat(*tabs * 4), docs),
-                buffer,
-            );
-            *tabs -= 1;
-        }
-        *tabs -= 1;
-        white(false, "\n".to_string(), buffer);
+        white(
+            false,
+            format!("{}{}\n", " ".repeat((*tabs + 1) * 4), intrinsic.docs()),
+            buffer,
+        );
     }
+    *tabs -= 1;
+    white(false, "\n".to_string(), buffer);
 }
 
 #[derive(Default)]
 pub struct Whamm {
-    pub fns: Vec<BoundFunction>,   // Comp-provided
     pub bound_vars: Vec<BoundVar>, // Comp-provided
-    // The utility functions that can be invoked on a `str` type
-    pub utils_strings: Vec<BoundFunction>,
-    // The utility functions that can be invoked on a `bytes` type
-    pub utils_bytes: Vec<BoundFunction>,
-
     pub scripts: Vec<Script>,
 }
 impl Whamm {
     pub fn new() -> Self {
         Whamm {
-            fns: Whamm::get_bound_fns(),
             bound_vars: Whamm::get_bound_vars(),
-            utils_strings: Whamm::get_utils_strings(),
-            utils_bytes: Whamm::get_utils_bytes(),
-
             scripts: vec![],
         }
-    }
-
-    pub(crate) fn get_bound_fns() -> Vec<BoundFunction> {
-        vec![
-            Self::def_strcmp(),
-            Self::def_strcontains(),
-            Self::def_mem(),
-            Self::def_mem_cpy(),
-            Self::def_active_data_start(),
-            Self::def_active_data_len(),
-            Self::def_page_size(),
-            Self::def_mem_size(),
-            Self::def_write_str(),
-            Self::def_read_str(),
-        ]
-    }
-    fn def_strcontains() -> BoundFunction {
-        let params = vec![
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "str_addr".to_string(),
-                    loc: None,
-                },
-                DataType::Tuple {
-                    ty_info: vec![DataType::I32, DataType::I32],
-                },
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "needle".to_string(),
-                    loc: None,
-                },
-                DataType::Str,
-            ),
-        ];
-        BoundFunction::new(
-            "strcontains".to_string(),
-            "Check if a wasm string contains another wasm string as a substring (better to use string utility str.contains(str)).".to_string(),
-            params,
-            DataType::Boolean,
-            false,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_strcmp() -> BoundFunction {
-        let strcmp_params = vec![
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "str_addr".to_string(),
-                    loc: None,
-                },
-                DataType::Tuple {
-                    ty_info: vec![DataType::I32, DataType::I32],
-                },
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "value".to_string(),
-                    loc: None,
-                },
-                DataType::Str,
-            ),
-        ];
-
-        BoundFunction::new(
-            "strcmp".to_string(),
-            "Compare two wasm strings and return whether they are equivalent.".to_string(),
-            strcmp_params,
-            DataType::Boolean,
-            false,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_mem() -> BoundFunction {
-        let mem_params = vec![(
-            Expr::VarId {
-                definition: Definition::CompilerStatic,
-                name: "lib".to_string(),
-                loc: None,
-            },
-            DataType::Lib,
-        )];
-
-        BoundFunction::new(
-            "memid".to_string(),
-            "Get the ID of the memory assigned to an imported library.".to_string(),
-            mem_params,
-            DataType::U32,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_mem_cpy() -> BoundFunction {
-        let mem_params = vec![
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "src_mem".to_string(),
-                    loc: None,
-                },
-                DataType::U32,
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "src_ptr".to_string(),
-                    loc: None,
-                },
-                DataType::U32,
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "dst_mem".to_string(),
-                    loc: None,
-                },
-                DataType::U32,
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "dst_ptr".to_string(),
-                    loc: None,
-                },
-                DataType::U32,
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "len".to_string(),
-                    loc: None,
-                },
-                DataType::U32,
-            ),
-        ];
-
-        BoundFunction::new(
-            "memcpy".to_string(),
-            "Copy a region of bytes from the source to the destination memory.".to_string(),
-            mem_params,
-            DataType::empty_tuple(),
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_active_data_start() -> BoundFunction {
-        let params = vec![(
-            Expr::VarId {
-                definition: Definition::CompilerStatic,
-                name: "memid".to_string(),
-                loc: None,
-            },
-            DataType::U32,
-        )];
-
-        BoundFunction::new(
-            "active_data_start".to_string(),
-            "Get the starting address for the union of all active data segments for a specific memory in the module.".to_string(),
-            params,
-            DataType::U32,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_active_data_len() -> BoundFunction {
-        let params = vec![(
-            Expr::VarId {
-                definition: Definition::CompilerStatic,
-                name: "memid".to_string(),
-                loc: None,
-            },
-            DataType::U32,
-        )];
-
-        BoundFunction::new(
-            "active_data_len".to_string(),
-            "Get the length of the union of all active data segments for a specific memory in the module.".to_string(),
-            params,
-            DataType::U32,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_page_size() -> BoundFunction {
-        let params = vec![(
-            Expr::VarId {
-                definition: Definition::CompilerStatic,
-                name: "memid".to_string(),
-                loc: None,
-            },
-            DataType::U32,
-        )];
-
-        BoundFunction::new(
-            "page_size".to_string(),
-            "Get the page size of the specified memory in KiB.".to_string(),
-            params,
-            DataType::U32,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_mem_size() -> BoundFunction {
-        let params = vec![(
-            Expr::VarId {
-                definition: Definition::CompilerStatic,
-                name: "memid".to_string(),
-                loc: None,
-            },
-            DataType::U32,
-        )];
-
-        BoundFunction::new(
-            "mem_size".to_string(),
-            "Get the current size of the specified memory in pages.".to_string(),
-            params,
-            DataType::U32,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_write_str() -> BoundFunction {
-        let write_params = vec![
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "dst_mem".to_string(),
-                    loc: None,
-                },
-                DataType::U32,
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "ptr".to_string(),
-                    loc: None,
-                },
-                DataType::I32,
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "s".to_string(),
-                    loc: None,
-                },
-                DataType::Str,
-            ),
-        ];
-
-        BoundFunction::new(
-            "write_str".to_string(),
-            "Write a string to the target ptr address of the specified memory.".to_string(),
-            write_params,
-            DataType::empty_tuple(),
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_read_str() -> BoundFunction {
-        let write_params = vec![
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "src_mem".to_string(),
-                    loc: None,
-                },
-                DataType::U32,
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "ptr".to_string(),
-                    loc: None,
-                },
-                DataType::I32,
-            ),
-            (
-                Expr::VarId {
-                    definition: Definition::CompilerStatic,
-                    name: "l".to_string(),
-                    loc: None,
-                },
-                DataType::U32,
-            ),
-        ];
-
-        BoundFunction::new(
-            "read_str".to_string(),
-            "Read a string of length, l, from the target ptr address of the specified memory."
-                .to_string(),
-            write_params,
-            DataType::Str,
-            true,
-            false,
-            StackReq::None,
-        )
     }
 
     pub(crate) fn get_bound_vars() -> Vec<BoundVar> {
@@ -2148,101 +1846,6 @@ impl Whamm {
             requires: vec![],
             engine_only: false,
         }
-    }
-
-    pub(crate) fn get_utils_strings() -> Vec<BoundFunction> {
-        vec![
-            Self::def_addr(),
-            Self::def_len(),
-            Self::def_starts_with(),
-            Self::def_ends_with(),
-            Self::def_contains(),
-        ]
-    }
-    pub(crate) fn get_utils_bytes() -> Vec<BoundFunction> {
-        vec![Self::def_addr(), Self::def_len()]
-    }
-    fn def_addr() -> BoundFunction {
-        BoundFunction::new(
-            "addr".to_string(),
-            "Get the address of a string in memory.".to_string(),
-            vec![],
-            DataType::U32,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_len() -> BoundFunction {
-        BoundFunction::new(
-            "len".to_string(),
-            "Get the length of a string.".to_string(),
-            vec![],
-            DataType::U32,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_starts_with() -> BoundFunction {
-        let starts_with_params = vec![(
-            Expr::VarId {
-                definition: Definition::CompilerStatic,
-                name: "prefix".to_string(),
-                loc: None,
-            },
-            DataType::Str,
-        )];
-
-        BoundFunction::new(
-            "starts_with".to_string(),
-            "Whether the string has the specified prefix.".to_string(),
-            starts_with_params,
-            DataType::Boolean,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_ends_with() -> BoundFunction {
-        let ends_with_params = vec![(
-            Expr::VarId {
-                definition: Definition::CompilerStatic,
-                name: "suffix".to_string(),
-                loc: None,
-            },
-            DataType::Str,
-        )];
-
-        BoundFunction::new(
-            "ends_with".to_string(),
-            "Whether the string has the specified suffix.".to_string(),
-            ends_with_params,
-            DataType::Boolean,
-            true,
-            true,
-            StackReq::None,
-        )
-    }
-    fn def_contains() -> BoundFunction {
-        let contains_params = vec![(
-            Expr::VarId {
-                definition: Definition::CompilerStatic,
-                name: "pattern".to_string(),
-                loc: None,
-            },
-            DataType::Str,
-        )];
-
-        BoundFunction::new(
-            "contains".to_string(),
-            "Whether the string has the specified sub-string.".to_string(),
-            contains_params,
-            DataType::Boolean,
-            true,
-            true,
-            StackReq::None,
-        )
     }
 
     pub fn add_script(&mut self, mut script: Script) -> usize {
@@ -2593,46 +2196,6 @@ fn get_loc(rule_part: &Option<RulePart>) -> Option<Location> {
         }
     }
     None
-}
-
-#[derive(Clone, Debug)]
-pub struct BoundFunction {
-    pub docs: String,
-    pub function: Fn,
-    pub req_args: StackReq,
-}
-impl BoundFunction {
-    pub fn new(
-        name: String,
-        docs: String,
-        params: Vec<(Expr, DataType)>,
-        return_ty: DataType,
-        is_static: bool,
-        runnable_in_report_decl_init: bool,
-        req_args: StackReq,
-    ) -> Self {
-        Self {
-            docs,
-            function: Fn {
-                runnable_in_report_decl_init,
-                def: if is_static {
-                    Definition::CompilerStatic
-                } else {
-                    Definition::CompilerDynamic
-                },
-                name: FnId { name, loc: None },
-                params,
-                results: return_ty,
-                scope_id: 0,
-                body: Block {
-                    stmts: vec![],
-                    results: None,
-                    loc: None,
-                },
-            },
-            req_args,
-        }
-    }
 }
 
 // =====================

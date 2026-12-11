@@ -5,6 +5,7 @@ use crate::emitter::rewriting::rules::APP_BYTES_VAR_NAME;
 use crate::generator::analysis_visitor::AnalysisVisitor;
 use crate::generator::ast::{Probe, ScopeDecls, Script, StackReq, WhammParam, WhammParams};
 use crate::lang_features::report_vars::{BytecodeLoc, LocationData, Metadata as ReportMetadata};
+use crate::parser::intrinsics;
 use crate::parser::provider_handler::{
     BoundVar, Event, ModeKind, Package, Probe as ParserProbe, Provider,
 };
@@ -77,7 +78,8 @@ pub struct MetadataCollector<'a> {
     // misc. trackers
     pub used_user_library_fns: UserLibs,
     pub used_user_library_mems: HashSet<String>,
-    pub used_bound_fns: HashSet<(String, String)>,
+    /// The intrinsics used by this script (like strcmp/strcontains)
+    pub used_bound_fns: HashSet<&'static str>,
     pub used_report_var_dts: HashSet<DataType>,
     pub used_app_bytes: bool,
     pub check_strcmp: bool,
@@ -264,8 +266,7 @@ impl<'a> MetadataCollector<'a> {
                 let rhs = self.visit_expr_inner(rhs);
                 if self.check_strcmp {
                     // if this flag is still true, we need the strcmp function!
-                    self.used_bound_fns
-                        .insert(("whamm".to_string(), "strcmp".to_string()));
+                    self.used_bound_fns.insert("strcmp");
                 }
                 self.check_strcmp = false;
                 Expr::BinOp {
@@ -295,7 +296,7 @@ impl<'a> MetadataCollector<'a> {
 
                 // Resolve the call's record + bookkeeping based on CallKind.
                 // No ambient lookup (issue #305 is structurally impossible).
-                let (def, ret_ty, req_args, context, is_lib, is_static_lib) = match kind {
+                let (def, ret_ty, req_args, is_lib, is_static_lib) = match kind {
                     CallKind::Lib {
                         rec_id,
                         lib_name,
@@ -324,33 +325,30 @@ impl<'a> MetadataCollector<'a> {
                         ) else {
                             return expr.clone();
                         };
-                        (def, ret_ty, StackReq::None, None, true, is_static)
+                        (def, ret_ty, StackReq::None, true, is_static)
                     }
                     CallKind::TypeUtil {
-                        rec_id,
                         receiver_var,
                         receiver_ty,
                         receiver_def,
                     } => {
-                        let Some(Record::LibFn { results, def, .. }) =
-                            self.table.get_record(*rec_id).cloned()
+                        let Some(intrinsic) = intrinsics::lookup_method(receiver_ty, &fn_name)
                         else {
                             self.err.add_internal_error(
-                                &format!("{UNEXPECTED_ERR_MSG} CallKind::TypeUtil resolved to non-LibFn record"),
+                                &format!("{UNEXPECTED_ERR_MSG} CallKind::TypeUtil resolved to unknown method `{fn_name}`"),
                                 expr.loc(),
                             );
                             return expr.clone();
                         };
+                        let def = intrinsic.definition();
+                        let ret_ty = intrinsic.signature().ret.resolve();
                         // Type-util-specific bookkeeping
                         if fn_name == "contains" {
-                            self.used_bound_fns
-                                .insert(("whamm".to_string(), "strcmp".to_string()));
-                            self.used_bound_fns
-                                .insert(("whamm".to_string(), "strcontains".to_string()));
+                            self.used_bound_fns.insert("strcmp");
+                            self.used_bound_fns.insert("strcontains");
                         }
                         if matches!(receiver_ty, DataType::Str) {
-                            self.used_bound_fns
-                                .insert(("whamm".to_string(), "strcmp".to_string()));
+                            self.used_bound_fns.insert("strcmp");
                             if receiver_def.is_comp_defined() {
                                 self.push_metadata(receiver_var, receiver_ty);
                             }
@@ -359,14 +357,29 @@ impl<'a> MetadataCollector<'a> {
                         {
                             self.push_metadata(receiver_var, receiver_ty);
                         }
-                        let Some(ret_ty) =
-                            single_result_ty(&results, &fn_name, expr.loc(), self.err)
-                        else {
+                        (def, ret_ty, StackReq::None, false, false)
+                    }
+                    CallKind::Intrinsic { name } => {
+                        let Some(intrinsic) = intrinsics::lookup_global(name) else {
+                            self.err.add_internal_error(
+                                &format!("{UNEXPECTED_ERR_MSG} CallKind::Intrinsic resolved to unknown builtin `{name}`"),
+                                expr.loc(),
+                            );
                             return expr.clone();
                         };
-                        (def, ret_ty, StackReq::None, None, false, false)
+                        if matches!(intrinsic.definition(), Definition::CompilerDynamic) {
+                            self.used_bound_fns.insert(intrinsic.name());
+                        }
+                        let sig = intrinsic.signature();
+                        (
+                            intrinsic.definition(),
+                            sig.ret.resolve(),
+                            sig.req_args,
+                            false,
+                            false,
+                        )
                     }
-                    CallKind::Global { rec_id, context } => {
+                    CallKind::Global { rec_id, .. } => {
                         let Some(Record::Fn {
                             def,
                             ret_ty,
@@ -380,7 +393,7 @@ impl<'a> MetadataCollector<'a> {
                             );
                             return expr.clone();
                         };
-                        (def, ret_ty, req_args, Some(context.clone()), false, false)
+                        (def, ret_ty, req_args, false, false)
                     }
                     CallKind::Pending { .. } => {
                         self.err.add_internal_error(
@@ -392,12 +405,7 @@ impl<'a> MetadataCollector<'a> {
                 };
 
                 self.check_strcmp &= matches!(ret_ty, DataType::Str);
-                if matches!(def, Definition::CompilerDynamic) {
-                    if let Some(context) = context {
-                        // will need to emit this function!
-                        self.used_bound_fns.insert((context, fn_name.clone()));
-                    }
-                } else if matches!(def, Definition::CompilerStatic) && fn_name == "memid" {
+                if matches!(def, Definition::CompilerStatic) && fn_name == "memid" {
                     let target_lib = args.first().unwrap();
                     let Expr::VarId { name, .. } = target_lib else {
                         panic!("not supported")

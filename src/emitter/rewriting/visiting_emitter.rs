@@ -1204,26 +1204,6 @@ impl<'a, 'ir> VisitingEmitter<'a, 'ir> {
         true
     }
 
-    fn handle_memcpy(&mut self) -> bool {
-        // this is handled in the shared emitter utils
-        false
-    }
-
-    fn handle_mem_size(&mut self) -> bool {
-        // this is handled in the shared emitter utils
-        false
-    }
-
-    fn handle_write_str(&mut self) -> bool {
-        // this is handled in the shared emitter utils
-        false
-    }
-
-    fn handle_read_str(&mut self) -> bool {
-        // this is handled in the shared emitter utils
-        false
-    }
-
     // Args are assumed to be already folded by the pre-emit fold pass in InstrGenerator.
     fn handle_special_fn_call(
         &mut self,
@@ -1236,19 +1216,10 @@ impl<'a, 'ir> VisitingEmitter<'a, 'ir> {
             "alt_call_by_name" => self.handle_alt_call_by_name(args, err),
             "alt_call_by_id" => self.handle_alt_call_by_id(args, err),
             "drop_args" => self.handle_drop_args(err),
-            "memcpy" => self.handle_memcpy(),
-            "mem_size" => self.handle_mem_size(),
-            "write_str" => self.handle_write_str(),
-            "read_str" => self.handle_read_str(),
             "resolve_funcref" => {
                 unreachable!("resolve_funcref should be handled in the generic emit_expr path")
             }
-            _ => {
-                unreachable!(
-                    "{} Could not find handler for static function with name: {}",
-                    UNEXPECTED_ERR_MSG, target_fn_name
-                );
-            }
+            _ => false,
         }
     }
 

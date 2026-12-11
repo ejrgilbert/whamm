@@ -2,8 +2,8 @@ use crate::emitter::module_emitter::ModuleEmitter;
 use crate::lang_features::report_vars::{BytecodeLoc, LocationData};
 use crate::parser::provider_handler::{BoundFunc, Event, ModeKind, Package, Probe, Provider};
 use crate::parser::types::{
-    Block, BoundFunction, DataType, Definition, Expr, Fn, FnId, Global, Group, Location, Script,
-    Statement, Value, Whamm, WhammVisitorMut,
+    Block, DataType, Definition, Expr, Fn, Global, Group, Location, Script, Statement, Value,
+    Whamm, WhammVisitorMut,
 };
 use crate::verifier::types::Record;
 use itertools::Itertools;
@@ -32,36 +32,22 @@ fn create_curr_loc(curr_script_id: u8, probe: &ast::Probe, wei: bool) -> Locatio
     }
 }
 fn emit_needed_funcs(
-    funcs: HashSet<(String, String)>,
+    funcs: HashSet<&'static str>,
     emitter: &mut ModuleEmitter,
     injected_funcs: &mut Vec<FunctionID>,
 ) {
     // Sort so that dependencies are emitted before dependents.
     // strcmp must come before strcontains since strcontains calls strcmp.
     let mut funcs: Vec<_> = funcs.into_iter().collect();
-    funcs.sort_by_key(|(_, name)| match name.as_str() {
+    funcs.sort_by_key(|name| match *name {
         "strcmp" => 0,
         "strcontains" => 1,
         _ => 2,
     });
-    for (context, fname) in funcs.iter() {
-        if let Some(fid) = emitter.emit_bound_fn(
-            context,
-            &Fn {
-                runnable_in_report_decl_init: true,
-                def: Definition::CompilerDynamic,
-                name: FnId {
-                    name: fname.clone(),
-                    loc: None,
-                },
-                params: vec![],
-                results: DataType::Boolean,
-                body: Default::default(),
-                scope_id: 0,
-            },
-        ) {
+    for fname in funcs {
+        if let Some(fid) = emitter.emit_helper_fn(fname) {
             injected_funcs.push(fid);
-        };
+        }
     }
 }
 
@@ -202,13 +188,6 @@ impl<T: GeneratingVisitor> WhammVisitorMut<bool> for T {
     fn visit_whamm(&mut self, whamm: &mut Whamm) -> bool {
         self.set_context_name("whamm".to_string());
         let mut is_success = true;
-        // visit fns
-        whamm
-            .fns
-            .iter_mut()
-            .for_each(|BoundFunction { function, .. }| {
-                is_success &= self.visit_fn(function);
-            });
         // do not inject globals into Wasm that are used/defined by the compiler
         // because they are statically-defined and folded away
 

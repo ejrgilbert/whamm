@@ -1,5 +1,5 @@
 use crate::generator::ast::StackReq;
-use crate::parser::types::{CallKind, DataType, DeclModifiers, Definition, FnId, Location, Value};
+use crate::parser::types::{DataType, DeclModifiers, Definition, FnId, Location, Value};
 use pest::error::LineColLocation;
 use std::collections::HashMap;
 use std::fmt;
@@ -296,21 +296,6 @@ impl SymbolTable {
             None
         }
     }
-    /// Build a `CallKind::Global` for a known function name. Used by passes
-    /// that synthesize call expressions after type-checking (the expression
-    /// folder, the string-utils emitter) so those Calls don't need to be
-    /// re-resolved by downstream consumers. Falls back to
-    /// `CallKind::Pending` (with no obj/annotation) if the name doesn't bind
-    /// to a `Fn` record — downstream emission then reports an error.
-    pub fn resolve_global_call(&self, fn_name: &str) -> CallKind {
-        let (rec_id_opt, _, context) = self.lookup_with_context(fn_name);
-        match rec_id_opt {
-            Some(rec_id) if matches!(self.get_record(rec_id), Some(Record::Fn { .. })) => {
-                CallKind::Global { rec_id, context }
-            }
-            _ => CallKind::pending(),
-        }
-    }
     pub fn lookup_fn(&self, key: &str, fail_on_miss: bool) -> Option<&Record> {
         if let Some(rec) = self.lookup(key).and_then(|id| self.get_record(id)) {
             if matches!(rec, Record::Fn { .. }) {
@@ -326,18 +311,6 @@ impl SymbolTable {
                 unreachable!("Could not find fn for: {}", key);
             }
             None
-        }
-    }
-    pub fn lookup_fn_mut(&mut self, key: &str) -> Option<&mut Record> {
-        if let Some(rec) = self.lookup(key).and_then(|id| self.get_record_mut(id)) {
-            if matches!(rec, Record::Fn { .. }) {
-                Some(rec)
-            } else {
-                Self::no_match(rec, "Fn");
-                None
-            }
-        } else {
-            unreachable!("Could not find fn for: {}", key);
         }
     }
 
@@ -616,7 +589,6 @@ pub enum Record {
     Whamm {
         fns: Vec<usize>,
         globals: Vec<usize>,
-        type_utils: HashMap<DataType, usize>, // points to a Record::Library
         scripts: Vec<usize>,
     },
     Script {

@@ -33,7 +33,7 @@ impl InitGenerator<'_, '_, '_> {
     pub fn run(
         &mut self,
         whamm: &mut Whamm,
-        used_bound_funcs: HashSet<(String, String)>,
+        used_bound_funcs: HashSet<&'static str>,
         strings_to_emit: Vec<String>,
         used_app_bytes: bool,
         has_probe_state_init: bool,
@@ -62,7 +62,7 @@ impl GeneratingVisitor for InitGenerator<'_, '_, '_> {
     }
 
     fn emit_func(&mut self, f: &mut crate::parser::types::Fn) -> Option<FunctionID> {
-        self.emitter.emit_fn("TODO", f)
+        self.emitter.emit_fn(f)
     }
 
     fn emit_global(

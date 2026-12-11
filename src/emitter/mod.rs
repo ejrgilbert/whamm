@@ -1,4 +1,5 @@
 #![allow(clippy::too_many_arguments)]
+pub mod intrinsics;
 mod locals_tracker;
 pub mod memory_allocator;
 pub mod module_emitter;

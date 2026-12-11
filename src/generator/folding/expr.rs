@@ -6,7 +6,10 @@ use crate::emitter::rewriting::rules::data_segments::{
     get_active_data_len, get_active_data_start, get_page_size_of, mem_id_exists,
 };
 use crate::lang_features::libraries::registry::WasmRegistry;
-use crate::lang_features::type_utils::strings::StringUtils;
+use crate::parser::intrinsics::{
+    ActiveDataLen, ActiveDataStart, BytesAddr, BytesLen, Intrinsic, MemSize, Memid, Namespace,
+    PageSize, ReceiverClass, StrAddr, StrContains, StrEndsWith, StrLen, StrStartsWith,
+};
 use crate::parser::types::Definition::User;
 use crate::parser::types::{
     expr_to_value, expr_to_wasm_val, BinOp, CallKind, DataType, Definition, Expr, Location, NumLit,
@@ -140,95 +143,9 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                 );
             }
         }
-        match receiver_ty {
-            DataType::Str => Some(self.fold_string_utils_call(func_name, &val, arg_vals, loc, err)),
-            DataType::Bytes => Some(self.fold_bytes_utils_call(func_name, &val, loc, err)),
-            _ => unreachable!("Utility functions not supported for type: {receiver_ty}"),
-        }
-    }
-
-    fn fold_bytes_utils_call(
-        &mut self,
-        fn_name: &str,
-        val: &Value,
-        loc: &Option<Location>,
-        err: &mut ErrorGen,
-    ) -> Expr {
-        let Value::Bytes { addr, len, .. } = val else {
-            err.add_internal_error(
-                &format!("expected a bytes value for a bytes utility call, got: {val:?}"),
-                loc,
-            );
-            return Expr::Primitive {
-                val: Value::gen_u32(0),
-                loc: loc.clone(),
-            };
-        };
-        let res = match fn_name {
-            "addr" => *addr,
-            "len" => *len,
-            _ => unreachable!("Unrecognized bytes utility function name: {:?}", fn_name),
-        };
-        Expr::Primitive {
-            val: Value::gen_u32(res),
-            loc: loc.clone(),
-        }
-    }
-
-    fn fold_string_utils_call(
-        &mut self,
-        fn_name: &str,
-        val: &Value,
-        args: Vec<Value>,
-        loc: &Option<Location>,
-        err: &mut ErrorGen,
-    ) -> Expr {
-        match fn_name {
-            "len" => {
-                let res = StringUtils::len(val);
-                Expr::Primitive {
-                    val: Value::gen_u32(res),
-                    loc: loc.clone(),
-                }
-            }
-            "starts_with" => {
-                let res = StringUtils::starts_with(val, &args);
-                Expr::Primitive {
-                    val: Value::gen_bool(res),
-                    loc: loc.clone(),
-                }
-            }
-            "ends_with" => {
-                let res = StringUtils::ends_with(val, &args);
-                Expr::Primitive {
-                    val: Value::gen_bool(res),
-                    loc: loc.clone(),
-                }
-            }
-            "contains" => {
-                let res = StringUtils::contains(val, &args);
-                Expr::Primitive {
-                    val: Value::gen_bool(res),
-                    loc: loc.clone(),
-                }
-            }
-            "addr" => {
-                let res = match StringUtils::addr(val, self.emitted_strings) {
-                    Some(res) => res,
-                    None => {
-                        err.add_internal_error(
-                            "could not resolve the address of a string that was not emitted into memory",
-                            loc,
-                        );
-                        0
-                    }
-                };
-                Expr::Primitive {
-                    val: Value::gen_u32(res),
-                    loc: loc.clone(),
-                }
-            }
-            _ => unreachable!("Unrecognized string utility function name: {:?}", fn_name),
+        match lookup_method_fold(receiver_ty, func_name) {
+            Some(m) => Some(m.fold(self, &val, &arg_vals, loc, err)),
+            None => unreachable!("Utility functions not supported for type: {receiver_ty}"),
         }
     }
 
@@ -466,7 +383,9 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                                 loc: None,
                             }),
                             args: vec![lhs, rhs],
-                            kind: table.resolve_global_call("strcmp"),
+                            kind: CallKind::Intrinsic {
+                                name: "strcmp".to_string(),
+                            },
                             loc: loc.clone(),
                         };
                     }
@@ -497,7 +416,9 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                                     loc: None,
                                 }),
                                 args: vec![lhs, rhs],
-                                kind: table.resolve_global_call("strcmp"),
+                                kind: CallKind::Intrinsic {
+                                    name: "strcmp".to_string(),
+                                },
                                 loc: None,
                             }),
                             done_on: Some(DataType::I32),
@@ -1700,6 +1621,9 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                     loc: loc.clone(),
                 }
             }
+            CallKind::Intrinsic { name } => {
+                self.handle_special_fn_call(call, name, args, table, err)
+            }
             CallKind::Global { rec_id, .. } => {
                 let fn_name = match &**fn_target {
                     Expr::VarId { name, .. } => name.clone(),
@@ -1752,207 +1676,26 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
             ));
         }
 
-        match target_fn_name {
-            "addr" => self.handle_addr(call, &folded_args, table, err),
-            "len" => self.handle_len(call, &folded_args, table, err),
-            "memid" => self.handle_mem(&folded_args, table, err),
-            "active_data_start" => self.handle_active_data_start(call, &folded_args, err),
-            "active_data_len" => self.handle_active_data_len(call, &folded_args, err),
-            "page_size" => self.handle_page_size_of(call, &folded_args, err),
-            "mem_size" => self.handle_mem_size(call, &folded_args, err),
-            _ => {
-                let Expr::Call {
-                    fn_target,
-                    kind,
-                    loc,
-                    ..
-                } = call
-                else {
-                    unreachable!();
-                };
-                Expr::Call {
-                    fn_target: fn_target.clone(),
-                    args: folded_args,
-                    kind: kind.clone(),
-                    loc: loc.clone(),
-                }
-            }
+        // Foldable builtins
+        if let Some(foldable) = lookup_fold(target_fn_name) {
+            return foldable.fold(self, call, &folded_args, table, err);
         }
-    }
 
-    fn check_mem_id(&self, orig_call: &Expr, args: &[Expr], err: &mut ErrorGen) -> Option<u32> {
-        let mem_id = Self::get_u32(&args[0])?;
-        if !mem_id_exists(self.app_wasm, MemoryID(mem_id)) {
-            err.add_instr_error_at(&format!("no memory with id {mem_id}"), orig_call.loc());
-            return None;
-        }
-        Some(mem_id)
-    }
-
-    fn fold_mem_builtin(
-        &self,
-        orig_call: &Expr,
-        args: &[Expr],
-        err: &mut ErrorGen,
-        value_of: impl FnOnce(u32) -> u32,
-    ) -> Expr {
-        if Self::get_u32(&args[0]).is_none() {
-            return orig_call.clone();
-        }
-        let val = match self.check_mem_id(orig_call, args, err) {
-            Some(mem_id) => value_of(mem_id),
-            None => 0,
-        };
-        Expr::Primitive {
-            val: Value::gen_u32(val),
-            loc: orig_call.loc().clone(),
-        }
-    }
-
-    fn handle_active_data_start(
-        &self,
-        orig_call: &Expr,
-        args: &[Expr],
-        err: &mut ErrorGen,
-    ) -> Expr {
-        self.fold_mem_builtin(orig_call, args, err, |mem_id| {
-            get_active_data_start(self.app_wasm, MemoryID(mem_id))
-        })
-    }
-
-    fn handle_active_data_len(&self, orig_call: &Expr, args: &[Expr], err: &mut ErrorGen) -> Expr {
-        self.fold_mem_builtin(orig_call, args, err, |mem_id| {
-            get_active_data_len(self.app_wasm, MemoryID(mem_id))
-        })
-    }
-
-    fn handle_page_size_of(&self, orig_call: &Expr, args: &[Expr], err: &mut ErrorGen) -> Expr {
-        self.fold_mem_builtin(orig_call, args, err, |mem_id| {
-            get_page_size_of(self.app_wasm, MemoryID(mem_id))
-        })
-    }
-
-    fn handle_mem_size(&self, orig_call: &Expr, args: &[Expr], err: &mut ErrorGen) -> Expr {
-        if Self::get_u32(&args[0]).is_none() {
-            err.add_instr_error_at("mem_size expects a constant memory index", args[0].loc());
-            return zero(&DataType::U32, orig_call.loc().clone());
-        }
-        if self.check_mem_id(orig_call, args, err).is_none() {
-            return Expr::Primitive {
-                val: Value::gen_u32(0),
-                loc: orig_call.loc().clone(),
-            };
-        }
         let Expr::Call {
             fn_target,
             kind,
             loc,
             ..
-        } = orig_call
+        } = call
         else {
             unreachable!();
         };
         Expr::Call {
             fn_target: fn_target.clone(),
-            args: args.to_vec(),
+            args: folded_args,
             kind: kind.clone(),
             loc: loc.clone(),
         }
-    }
-
-    fn handle_addr(
-        &mut self,
-        orig_call: &Expr,
-        args: &[Expr],
-        table: &SymbolTable,
-        err: &mut ErrorGen,
-    ) -> Expr {
-        // Assume the correct args since we've gone through typechecking at this point!
-        let arg0 = self.fold_expr_inner(&args[0], table, err);
-        let s = match arg0 {
-            Expr::Primitive {
-                val: Value::Str { val, .. },
-                ..
-            } => val.clone(),
-            _ => return orig_call.clone(),
-        };
-        let addr = self.emitted_strings.get(&s).unwrap().mem_offset;
-
-        Expr::Primitive {
-            val: Value::gen_u32(addr as u32),
-            loc: None,
-        }
-    }
-
-    fn handle_len(
-        &mut self,
-        orig_call: &Expr,
-        args: &[Expr],
-        table: &SymbolTable,
-        err: &mut ErrorGen,
-    ) -> Expr {
-        // Assume the correct args since we've gone through typechecking at this point!
-        let arg0 = self.fold_expr_inner(&args[0], table, err);
-        let s = match arg0 {
-            Expr::Primitive {
-                val: Value::Str { val, .. },
-                ..
-            } => val.clone(),
-            _ => return orig_call.clone(),
-        };
-
-        Expr::Primitive {
-            val: Value::gen_u32(s.len() as u32),
-            loc: None,
-        }
-    }
-
-    fn handle_mem(&mut self, args: &[Expr], table: &SymbolTable, err: &mut ErrorGen) -> Expr {
-        // `memid` is overloaded: takes a library handle/bytes/or str
-        let arg = &args[0];
-        let loc = arg.loc().clone();
-
-        // Library handle -> its imported memory.
-        if let Expr::VarId { name, .. } = arg {
-            if let Some(Record::Library { mem_id, .. }) = table.lookup_lib(name, false) {
-                return match mem_id {
-                    Some(mem_id) => Expr::Primitive {
-                        val: Value::gen_u32(*mem_id),
-                        loc: None,
-                    },
-                    None => {
-                        err.add_instr_error_at(
-                            &format!("memory has not been imported for library `{name}`"),
-                            &loc,
-                        );
-                        zero(&DataType::U32, None)
-                    }
-                };
-            }
-        }
-
-        // bytes / str: instrumentation memory!
-        if let Expr::Primitive {
-            val: Value::Bytes { mem_id, .. },
-            ..
-        } = self.fold_expr_inner(arg, table, err)
-        {
-            return Expr::Primitive {
-                val: Value::gen_u32(mem_id),
-                loc,
-            };
-        }
-        if let Some(str_addr) = self.emitted_strings.values().next() {
-            return Expr::Primitive {
-                val: Value::gen_u32(str_addr.mem_id),
-                loc,
-            };
-        }
-        err.add_instr_error_at(
-            "cannot resolve the memory for this value (no bytes were emitted for it)",
-            &loc,
-        );
-        zero(&DataType::U32, None)
     }
 
     fn fold_var_id(&mut self, var_id: &Expr, table: &SymbolTable) -> Expr {
@@ -2131,4 +1874,402 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
         };
         (lhs_val, rhs_val)
     }
+}
+
+/// Registry of the foldable intrinsics.
+static FOLDERS: &[&dyn Fold] = &[
+    &Memid,
+    &PageSize,
+    &ActiveDataStart,
+    &ActiveDataLen,
+    &MemSize,
+];
+fn lookup_fold(name: &str) -> Option<&'static dyn Fold> {
+    FOLDERS.iter().copied().find(|f| f.name() == name)
+}
+
+trait Fold: Intrinsic {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr;
+}
+
+/// Validate that `args[0]` is a constant memory index naming an existing memory.
+fn check_mem_id(
+    app_wasm: &Module,
+    orig_call: &Expr,
+    args: &[Expr],
+    err: &mut ErrorGen,
+) -> Option<u32> {
+    let mem_id = ExprFolder::get_u32(&args[0])?;
+    if !mem_id_exists(app_wasm, MemoryID(mem_id)) {
+        err.add_instr_error_at(&format!("no memory with id {mem_id}"), orig_call.loc());
+        return None;
+    }
+    Some(mem_id)
+}
+
+/// Fold a memory builtin to a constant when its memory index is const and
+/// resolvable; otherwise leave the call for the emitter.
+fn fold_mem_builtin(
+    app_wasm: &Module,
+    orig_call: &Expr,
+    args: &[Expr],
+    err: &mut ErrorGen,
+    value_of: impl FnOnce(u32) -> u32,
+) -> Expr {
+    if ExprFolder::get_u32(&args[0]).is_none() {
+        return orig_call.clone();
+    }
+    let val = match check_mem_id(app_wasm, orig_call, args, err) {
+        Some(mem_id) => value_of(mem_id),
+        None => 0,
+    };
+    Expr::Primitive {
+        val: Value::gen_u32(val),
+        loc: orig_call.loc().clone(),
+    }
+}
+
+impl Fold for Memid {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        _call: &Expr,
+        args: &[Expr],
+        table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        let arg = &args[0];
+        let loc = arg.loc().clone();
+
+        // Library handle -> its imported memory.
+        if let Expr::VarId { name, .. } = arg {
+            if let Some(Record::Library { mem_id, .. }) = table.lookup_lib(name, false) {
+                return match mem_id {
+                    Some(mem_id) => Expr::Primitive {
+                        val: Value::gen_u32(*mem_id),
+                        loc: None,
+                    },
+                    None => {
+                        err.add_instr_error_at(
+                            &format!("memory has not been imported for library `{name}`"),
+                            &loc,
+                        );
+                        zero(&DataType::U32, None)
+                    }
+                };
+            }
+        }
+
+        // bytes / str: instrumentation memory.
+        if let Expr::Primitive {
+            val: Value::Bytes { mem_id, .. },
+            ..
+        } = folder.fold_expr_inner(arg, table, err)
+        {
+            return Expr::Primitive {
+                val: Value::gen_u32(mem_id),
+                loc,
+            };
+        }
+        if let Some(str_addr) = folder.emitted_strings.values().next() {
+            return Expr::Primitive {
+                val: Value::gen_u32(str_addr.mem_id),
+                loc,
+            };
+        }
+        err.add_instr_error_at(
+            "cannot resolve the memory for this value (no bytes were emitted for it)",
+            &loc,
+        );
+        zero(&DataType::U32, None)
+    }
+}
+
+impl Fold for PageSize {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        _table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        fold_mem_builtin(folder.app_wasm, call, args, err, |mem_id| {
+            get_page_size_of(folder.app_wasm, MemoryID(mem_id))
+        })
+    }
+}
+
+impl Fold for ActiveDataStart {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        _table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        fold_mem_builtin(folder.app_wasm, call, args, err, |mem_id| {
+            get_active_data_start(folder.app_wasm, MemoryID(mem_id))
+        })
+    }
+}
+
+impl Fold for ActiveDataLen {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        _table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        fold_mem_builtin(folder.app_wasm, call, args, err, |mem_id| {
+            get_active_data_len(folder.app_wasm, MemoryID(mem_id))
+        })
+    }
+}
+
+impl Fold for MemSize {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        call: &Expr,
+        args: &[Expr],
+        _table: &SymbolTable,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        if ExprFolder::get_u32(&args[0]).is_none() {
+            err.add_instr_error_at("mem_size expects a constant memory index", args[0].loc());
+            return zero(&DataType::U32, call.loc().clone());
+        }
+        if check_mem_id(folder.app_wasm, call, args, err).is_none() {
+            return Expr::Primitive {
+                val: Value::gen_u32(0),
+                loc: call.loc().clone(),
+            };
+        }
+        let Expr::Call {
+            fn_target,
+            kind,
+            loc,
+            ..
+        } = call
+        else {
+            unreachable!();
+        };
+        Expr::Call {
+            fn_target: fn_target.clone(),
+            args: args.to_vec(),
+            kind: kind.clone(),
+            loc: loc.clone(),
+        }
+    }
+}
+
+/// Registry of the foldable type methods.
+static METHOD_FOLDERS: &[&dyn FoldMethod] = &[
+    &StrLen,
+    &StrAddr,
+    &StrContains,
+    &StrStartsWith,
+    &StrEndsWith,
+    &BytesAddr,
+    &BytesLen,
+];
+fn lookup_method_fold(receiver_ty: &DataType, name: &str) -> Option<&'static dyn FoldMethod> {
+    METHOD_FOLDERS.iter().copied().find(|f| {
+        f.name() == name
+            && matches!(f.namespace(), Namespace::Method(ReceiverClass::Exact(t)) if &t == receiver_ty)
+    })
+}
+
+trait FoldMethod: Intrinsic {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        receiver: &Value,
+        args: &[Value],
+        loc: &Option<Location>,
+        err: &mut ErrorGen,
+    ) -> Expr;
+}
+
+impl FoldMethod for StrLen {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        _args: &[Value],
+        loc: &Option<Location>,
+        _err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_u32(StrFold::len(receiver)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for StrAddr {
+    fn fold(
+        &self,
+        folder: &mut ExprFolder,
+        receiver: &Value,
+        _args: &[Value],
+        loc: &Option<Location>,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        let res = match StrFold::addr(receiver, folder.emitted_strings) {
+            Some(res) => res,
+            None => {
+                err.add_internal_error(
+                    "could not resolve the address of a string that was not emitted into memory",
+                    loc,
+                );
+                0
+            }
+        };
+        Expr::Primitive {
+            val: Value::gen_u32(res),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for StrContains {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        args: &[Value],
+        loc: &Option<Location>,
+        _err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_bool(StrFold::contains(receiver, args)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for StrStartsWith {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        args: &[Value],
+        loc: &Option<Location>,
+        _err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_bool(StrFold::starts_with(receiver, args)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for StrEndsWith {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        args: &[Value],
+        loc: &Option<Location>,
+        _err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_bool(StrFold::ends_with(receiver, args)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+struct StrFold;
+impl StrFold {
+    fn get_str(s: &Value) -> &str {
+        let Value::Str { val: s } = s else {
+            unreachable!("Should have gotten a string value for the variable.")
+        };
+        s
+    }
+    /// Returns the address of the string in memory, or `None` if the string
+    /// has not been emitted into the data section yet.
+    fn addr(s: &Value, emitted_strings: &HashMap<String, StringAddr>) -> Option<u32> {
+        let s = Self::get_str(s);
+        emitted_strings
+            .get(&s.to_string())
+            .map(|addr| addr.mem_offset as u32)
+    }
+    /// Returns the length of the string, in bytes.
+    fn len(s: &Value) -> u32 {
+        Self::get_str(s).len() as u32
+    }
+    /// Whether the given pattern matches a prefix of this string.
+    fn starts_with(s: &Value, args: &[Value]) -> bool {
+        Self::get_str(s).starts_with(Self::get_str(args.first().unwrap()))
+    }
+    /// Whether the given pattern matches a suffix of this string.
+    fn ends_with(s: &Value, args: &[Value]) -> bool {
+        Self::get_str(s).ends_with(Self::get_str(args.first().unwrap()))
+    }
+    /// Whether the given pattern matches a sub-slice of this string.
+    fn contains(s: &Value, args: &[Value]) -> bool {
+        Self::get_str(s).contains(Self::get_str(args.first().unwrap()))
+    }
+}
+
+impl FoldMethod for BytesAddr {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        _args: &[Value],
+        loc: &Option<Location>,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_u32(bytes_field(receiver, loc, err, |addr, _len| addr)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+impl FoldMethod for BytesLen {
+    fn fold(
+        &self,
+        _folder: &mut ExprFolder,
+        receiver: &Value,
+        _args: &[Value],
+        loc: &Option<Location>,
+        err: &mut ErrorGen,
+    ) -> Expr {
+        Expr::Primitive {
+            val: Value::gen_u32(bytes_field(receiver, loc, err, |_addr, len| len)),
+            loc: loc.clone(),
+        }
+    }
+}
+
+fn bytes_field(
+    val: &Value,
+    loc: &Option<Location>,
+    err: &mut ErrorGen,
+    select: impl FnOnce(u32, u32) -> u32,
+) -> u32 {
+    let Value::Bytes { addr, len, .. } = val else {
+        err.add_internal_error(
+            &format!("expected a bytes value for a bytes utility call, got: {val:?}"),
+            loc,
+        );
+        return 0;
+    };
+    select(*addr, *len)
 }
