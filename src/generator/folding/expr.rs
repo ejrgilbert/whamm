@@ -1618,6 +1618,10 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                     loc: loc.clone(),
                 }
             }
+            CallKind::Intrinsic { name } => {
+                // Catalog builtins are all CompilerStatic: fold (or inline-emit).
+                self.handle_special_fn_call(call, name, args, table, err)
+            }
             CallKind::Global { rec_id, .. } => {
                 let fn_name = match &**fn_target {
                     Expr::VarId { name, .. } => name.clone(),
@@ -1670,79 +1674,25 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
             ));
         }
 
-        // Migrated builtins lower through their `Fold` impl; the rest still
-        // dispatch by name below.
+        // Foldable builtins
         if let Some(foldable) = lookup_fold(target_fn_name) {
             return foldable.fold(self, call, &folded_args, table, err);
         }
 
-        match target_fn_name {
-            "addr" => self.handle_addr(call, &folded_args, table, err),
-            "len" => self.handle_len(call, &folded_args, table, err),
-            _ => {
-                let Expr::Call {
-                    fn_target,
-                    kind,
-                    loc,
-                    ..
-                } = call
-                else {
-                    unreachable!();
-                };
-                Expr::Call {
-                    fn_target: fn_target.clone(),
-                    args: folded_args,
-                    kind: kind.clone(),
-                    loc: loc.clone(),
-                }
-            }
-        }
-    }
-
-    fn handle_addr(
-        &mut self,
-        orig_call: &Expr,
-        args: &[Expr],
-        table: &SymbolTable,
-        err: &mut ErrorGen,
-    ) -> Expr {
-        // Assume the correct args since we've gone through typechecking at this point!
-        let arg0 = self.fold_expr_inner(&args[0], table, err);
-        let s = match arg0 {
-            Expr::Primitive {
-                val: Value::Str { val, .. },
-                ..
-            } => val.clone(),
-            _ => return orig_call.clone(),
+        let Expr::Call {
+            fn_target,
+            kind,
+            loc,
+            ..
+        } = call
+        else {
+            unreachable!();
         };
-        let addr = self.emitted_strings.get(&s).unwrap().mem_offset;
-
-        Expr::Primitive {
-            val: Value::gen_u32(addr as u32),
-            loc: None,
-        }
-    }
-
-    fn handle_len(
-        &mut self,
-        orig_call: &Expr,
-        args: &[Expr],
-        table: &SymbolTable,
-        err: &mut ErrorGen,
-    ) -> Expr {
-        // Assume the correct args since we've gone through typechecking at this point!
-        let arg0 = self.fold_expr_inner(&args[0], table, err);
-        let s = match arg0 {
-            Expr::Primitive {
-                val: Value::Str { val, .. },
-                ..
-            } => val.clone(),
-            _ => return orig_call.clone(),
-        };
-
-        Expr::Primitive {
-            val: Value::gen_u32(s.len() as u32),
-            loc: None,
+        Expr::Call {
+            fn_target: fn_target.clone(),
+            args: folded_args,
+            kind: kind.clone(),
+            loc: loc.clone(),
         }
     }
 

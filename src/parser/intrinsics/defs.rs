@@ -5,10 +5,9 @@ use crate::parser::generic_constraint::GenericConstraint;
 use crate::parser::intrinsics::{
     Intrinsic, Namespace, Param, ParamTy, ReceiverClass, RetTy, Signature,
 };
-use crate::parser::types::DataType;
+use crate::parser::types::{DataType, Definition};
 
-/// `memid(<T: MemSource>) -> u32`: the id of the memory backing an imported
-/// library handle, or the instrumentation memory holding a `str`/`bytes`.
+/// `memid(<T: MemSource>) -> u32`
 pub struct Memid;
 impl Intrinsic for Memid {
     fn name(&self) -> &'static str {
@@ -28,9 +27,15 @@ impl Intrinsic for Memid {
             runnable_in_report_decl_init: true,
         }
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the ID of the memory assigned to an imported library."
+    }
 }
 
-/// `page_size(memid: u32) -> u32`: the page size of the given memory, in KiB.
+/// `page_size(memid: u32) -> u32`
 pub struct PageSize;
 impl Intrinsic for PageSize {
     fn name(&self) -> &'static str {
@@ -42,10 +47,15 @@ impl Intrinsic for PageSize {
     fn signature(&self) -> Signature {
         mem_builtin_sig()
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the page size of the specified memory in KiB."
+    }
 }
 
-/// `active_data_start(memid: u32) -> u32`: the starting address of the union of
-/// all active data segments for the given memory.
+/// `active_data_start(memid: u32) -> u32`
 pub struct ActiveDataStart;
 impl Intrinsic for ActiveDataStart {
     fn name(&self) -> &'static str {
@@ -57,10 +67,15 @@ impl Intrinsic for ActiveDataStart {
     fn signature(&self) -> Signature {
         mem_builtin_sig()
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the starting address for the union of all active data segments for a specific memory in the module."
+    }
 }
 
-/// `active_data_len(memid: u32) -> u32`: the length of the union of all active
-/// data segments for the given memory.
+/// `active_data_len(memid: u32) -> u32`
 pub struct ActiveDataLen;
 impl Intrinsic for ActiveDataLen {
     fn name(&self) -> &'static str {
@@ -72,9 +87,15 @@ impl Intrinsic for ActiveDataLen {
     fn signature(&self) -> Signature {
         mem_builtin_sig()
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the length of the union of all active data segments for a specific memory in the module."
+    }
 }
 
-/// `mem_size(memid: u32) -> u32`: the current size of the given memory, in pages.
+/// `mem_size(memid: u32) -> u32`
 pub struct MemSize;
 impl Intrinsic for MemSize {
     fn name(&self) -> &'static str {
@@ -86,9 +107,113 @@ impl Intrinsic for MemSize {
     fn signature(&self) -> Signature {
         mem_builtin_sig()
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the current size of the specified memory in pages."
+    }
 }
 
-/// `str.len() -> u32`: the length of the string in bytes.
+/// `memcpy(src_mem: u32, src_ptr: u32, dst_mem: u32, dst_ptr: u32, len: u32)`
+pub struct Memcpy;
+impl Intrinsic for Memcpy {
+    fn name(&self) -> &'static str {
+        "memcpy"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Global
+    }
+    fn signature(&self) -> Signature {
+        Signature {
+            params: vec![
+                u32_param("src_mem"),
+                u32_param("src_ptr"),
+                u32_param("dst_mem"),
+                u32_param("dst_ptr"),
+                u32_param("len"),
+            ],
+            ret: RetTy::Fixed(DataType::empty_tuple()),
+            req_args: StackReq::None,
+            runnable_in_report_decl_init: true,
+        }
+    }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Copy a region of bytes from the source to the destination memory."
+    }
+}
+
+/// `write_str(dst_mem: u32, ptr: i32, s: str)`
+pub struct WriteStr;
+impl Intrinsic for WriteStr {
+    fn name(&self) -> &'static str {
+        "write_str"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Global
+    }
+    fn signature(&self) -> Signature {
+        Signature {
+            params: vec![
+                u32_param("dst_mem"),
+                Param {
+                    name: "ptr",
+                    ty: ParamTy::Exact(DataType::I32),
+                },
+                Param {
+                    name: "s",
+                    ty: ParamTy::Exact(DataType::Str),
+                },
+            ],
+            ret: RetTy::Fixed(DataType::empty_tuple()),
+            req_args: StackReq::None,
+            runnable_in_report_decl_init: true,
+        }
+    }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Write a string to the target ptr address of the specified memory."
+    }
+}
+
+/// `read_str(src_mem: u32, ptr: i32, l: u32) -> str`
+pub struct ReadStr;
+impl Intrinsic for ReadStr {
+    fn name(&self) -> &'static str {
+        "read_str"
+    }
+    fn namespace(&self) -> Namespace {
+        Namespace::Global
+    }
+    fn signature(&self) -> Signature {
+        Signature {
+            params: vec![
+                u32_param("src_mem"),
+                Param {
+                    name: "ptr",
+                    ty: ParamTy::Exact(DataType::I32),
+                },
+                u32_param("l"),
+            ],
+            ret: RetTy::Fixed(DataType::Str),
+            req_args: StackReq::None,
+            runnable_in_report_decl_init: false,
+        }
+    }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Read a string of length, l, from the target ptr address of the specified memory."
+    }
+}
+
+/// `str.len() -> u32`
 pub struct StrLen;
 impl Intrinsic for StrLen {
     fn name(&self) -> &'static str {
@@ -100,9 +225,15 @@ impl Intrinsic for StrLen {
     fn signature(&self) -> Signature {
         u32_method_sig()
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the length of a string."
+    }
 }
 
-/// `str.addr() -> u32`: the address of the string in instrumentation memory.
+/// `str.addr() -> u32`
 pub struct StrAddr;
 impl Intrinsic for StrAddr {
     fn name(&self) -> &'static str {
@@ -114,9 +245,15 @@ impl Intrinsic for StrAddr {
     fn signature(&self) -> Signature {
         u32_method_sig()
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the address of a string in memory."
+    }
 }
 
-/// `str.contains(pattern: str) -> bool`.
+/// `str.contains(pattern: str) -> bool`
 pub struct StrContains;
 impl Intrinsic for StrContains {
     fn name(&self) -> &'static str {
@@ -128,9 +265,15 @@ impl Intrinsic for StrContains {
     fn signature(&self) -> Signature {
         str_predicate_sig("pattern")
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Whether the string has the specified sub-string."
+    }
 }
 
-/// `str.starts_with(prefix: str) -> bool`.
+/// `str.starts_with(prefix: str) -> bool`
 pub struct StrStartsWith;
 impl Intrinsic for StrStartsWith {
     fn name(&self) -> &'static str {
@@ -142,9 +285,15 @@ impl Intrinsic for StrStartsWith {
     fn signature(&self) -> Signature {
         str_predicate_sig("prefix")
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Whether the string has the specified prefix."
+    }
 }
 
-/// `str.ends_with(suffix: str) -> bool`.
+/// `str.ends_with(suffix: str) -> bool`
 pub struct StrEndsWith;
 impl Intrinsic for StrEndsWith {
     fn name(&self) -> &'static str {
@@ -156,9 +305,15 @@ impl Intrinsic for StrEndsWith {
     fn signature(&self) -> Signature {
         str_predicate_sig("suffix")
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Whether the string has the specified suffix."
+    }
 }
 
-/// `bytes.addr() -> u32`: the address of the bytes in instrumentation memory.
+/// `bytes.addr() -> u32`
 pub struct BytesAddr;
 impl Intrinsic for BytesAddr {
     fn name(&self) -> &'static str {
@@ -170,9 +325,15 @@ impl Intrinsic for BytesAddr {
     fn signature(&self) -> Signature {
         u32_method_sig()
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the address of a string in memory."
+    }
 }
 
-/// `bytes.len() -> u32`: the length of the bytes.
+/// `bytes.len() -> u32`
 pub struct BytesLen;
 impl Intrinsic for BytesLen {
     fn name(&self) -> &'static str {
@@ -184,14 +345,24 @@ impl Intrinsic for BytesLen {
     fn signature(&self) -> Signature {
         u32_method_sig()
     }
+    fn definition(&self) -> Definition {
+        Definition::CompilerStatic
+    }
+    fn docs(&self) -> &'static str {
+        "Get the length of a string."
+    }
+}
+
+fn u32_param(name: &'static str) -> Param {
+    Param {
+        name,
+        ty: ParamTy::Exact(DataType::U32),
+    }
 }
 
 fn mem_builtin_sig() -> Signature {
     Signature {
-        params: vec![Param {
-            name: "memid",
-            ty: ParamTy::Exact(DataType::U32),
-        }],
+        params: vec![u32_param("memid")],
         ret: RetTy::Fixed(DataType::U32),
         req_args: StackReq::None,
         runnable_in_report_decl_init: true,

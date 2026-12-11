@@ -9,6 +9,7 @@ use crate::generator::ast::Probe;
 use crate::lang_features::libraries::core::maps::map_adapter::{MapLibAdapter, MAP_LIB_MEM_OFFSET};
 use crate::lang_features::libraries::core::utils::utils_adapter::UtilsAdapter;
 use crate::lang_features::type_utils::strings::StringUtils;
+use crate::parser::intrinsics;
 use crate::parser::types::{
     BinOp, Block, CallKind, DataType, Definition, Expr, Location, NumLit, Statement, UnOp, Value,
 };
@@ -100,7 +101,7 @@ pub fn emit_body<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 }
 
 /// A `Statement::Expr` whose expression is a call to a CompilerStatic
-/// global function. Those get inlined via `handle_special_fn_call` rather
+/// global function. Those get inlined via `emit_intrinsic` rather
 /// than emitted as a normal `call` instruction. The follow-up emission
 /// (drop the synthesized return value, etc.) varies by caller.
 pub(crate) struct CompilerStaticStmtCall<'a> {
@@ -117,13 +118,12 @@ pub(crate) fn as_compiler_static_stmt_call<'a>(
     table: &SymbolTable,
 ) -> Option<CompilerStaticStmtCall<'a>> {
     let Statement::Expr {
-        expr:
-            Expr::Call {
-                fn_target,
-                args,
-                kind: CallKind::Global { rec_id, .. },
-                ..
-            },
+        expr: Expr::Call {
+            fn_target,
+            args,
+            kind,
+            ..
+        },
         ..
     } = stmt
     else {
@@ -133,13 +133,23 @@ pub(crate) fn as_compiler_static_stmt_call<'a>(
         Expr::VarId { name, .. } => name.clone(),
         _ => return None,
     };
-    let Record::Fn { def, ret_ty, .. } = table.get_record(*rec_id)? else {
-        unreachable!("CallKind::Global resolved to non-Fn record");
+    let ret_ty = match kind {
+        CallKind::Intrinsic { name } => intrinsics::lookup_global(name)?.signature().ret.resolve(),
+        CallKind::Global { rec_id, .. } => {
+            let Record::Fn { def, ret_ty, .. } = table.get_record(*rec_id)? else {
+                unreachable!("CallKind::Global resolved to non-Fn record");
+            };
+            if !matches!(def, Definition::CompilerStatic) {
+                return None;
+            }
+            ret_ty.clone()
+        }
+        _ => return None,
     };
-    matches!(def, Definition::CompilerStatic).then(|| CompilerStaticStmtCall {
+    Some(CompilerStaticStmtCall {
         fn_name,
         args,
-        ret_ty: ret_ty.clone(),
+        ret_ty,
     })
 }
 
@@ -151,7 +161,7 @@ pub fn emit_stmt<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 ) -> bool {
     // Probe bodies are pre-folded by FoldPass (dead-branch elimination).
     if let Some(call) = as_compiler_static_stmt_call(stmt, ctx.table) {
-        let res = handle_special_fn_call(call.fn_name, call.args, strategy, injector, ctx);
+        let res = emit_intrinsic(call.fn_name, call.args, strategy, injector, ctx);
         drop_results(&call.ret_ty, injector);
         return res;
     }
@@ -168,7 +178,7 @@ pub(crate) fn drop_results<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
     }
 }
 
-fn handle_special_fn_call<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
+fn emit_intrinsic<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
     target_fn_name: String,
     args: &[Expr],
     strategy: InjectStrategy,
@@ -467,23 +477,39 @@ fn emit_stmt_inner<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 }
 
 fn get_ret_tys_for(expr: &Expr, ctx: &mut EmitCtx) -> Vec<DataType> {
-    match expr {
-        Expr::Call { kind, .. } => match kind {
-            CallKind::Lib { rec_id, .. } | CallKind::TypeUtil { rec_id, .. } => {
-                let Some(Record::LibFn { results, .. }) = ctx.table.get_record(*rec_id) else {
-                    unreachable!("CallKind::Lib/TypeUtil resolved to non-LibFn record");
-                };
-                results.clone()
-            }
-            CallKind::Global { rec_id, .. } => {
-                let Some(Record::Fn { ret_ty, .. }) = ctx.table.get_record(*rec_id) else {
-                    unreachable!("CallKind::Global resolved to non-Fn record");
-                };
-                vec![ret_ty.clone()]
-            }
-            CallKind::Pending { .. } => unreachable!("unresolved call reached emission"),
+    let Expr::Call {
+        kind, fn_target, ..
+    } = expr
+    else {
+        return vec![DataType::empty_tuple()];
+    };
+    let fn_name = match fn_target.as_ref() {
+        Expr::VarId { name, .. } => name.as_str(),
+        _ => "",
+    };
+    match kind {
+        CallKind::Lib { rec_id, .. } => {
+            let Some(Record::LibFn { results, .. }) = ctx.table.get_record(*rec_id) else {
+                unreachable!("CallKind::Lib resolved to non-LibFn record");
+            };
+            results.clone()
+        }
+        CallKind::TypeUtil { receiver_ty, .. } => match intrinsics::lookup_method(receiver_ty, fn_name)
+        {
+            Some(i) => vec![i.signature().ret.resolve()],
+            None => unreachable!("CallKind::TypeUtil resolved to unknown method `{fn_name}`"),
         },
-        _ => vec![DataType::empty_tuple()],
+        CallKind::Intrinsic { name } => match intrinsics::lookup_global(name) {
+            Some(i) => vec![i.signature().ret.resolve()],
+            None => unreachable!("CallKind::Intrinsic resolved to unknown builtin `{name}`"),
+        },
+        CallKind::Global { rec_id, .. } => {
+            let Some(Record::Fn { ret_ty, .. }) = ctx.table.get_record(*rec_id) else {
+                unreachable!("CallKind::Global resolved to non-Fn record");
+            };
+            vec![ret_ty.clone()]
+        }
+        CallKind::Pending { .. } => unreachable!("unresolved call reached emission"),
     }
 }
 
@@ -1253,6 +1279,10 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
                 );
             }
 
+            if let CallKind::Intrinsic { name } = kind {
+                return emit_intrinsic(name.clone(), args, strategy, injector, ctx);
+            }
+
             // For everything else, look up the addr from the resolved record.
             // CompilerStatic global calls have their own special-emission path.
             let addr = match kind {
@@ -1267,7 +1297,7 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
                         unreachable!("CallKind::Global resolved to non-Fn record");
                     };
                     if matches!(def, Definition::CompilerStatic) {
-                        return handle_special_fn_call(fn_name, args, strategy, injector, ctx);
+                        return emit_intrinsic(fn_name, args, strategy, injector, ctx);
                     }
                     *addr
                 }
@@ -1283,7 +1313,9 @@ pub(crate) fn emit_expr<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
                     );
                     return false;
                 }
-                CallKind::TypeUtil { .. } => unreachable!("handled above"),
+                CallKind::TypeUtil { .. } | CallKind::Intrinsic { .. } => {
+                    unreachable!("handled above")
+                }
             };
 
             // Emit args. Args carry their own CallKind, so there's no ambient

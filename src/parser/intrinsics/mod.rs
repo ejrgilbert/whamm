@@ -1,10 +1,8 @@
 //! Registry of whamm's builtins and type methods.
 
-#![allow(dead_code)]
-
 use crate::generator::ast::StackReq;
 use crate::parser::generic_constraint::GenericConstraint;
-use crate::parser::types::DataType;
+use crate::parser::types::{DataType, Definition};
 
 mod defs;
 
@@ -21,6 +19,9 @@ pub fn intrinsics() -> &'static [&'static dyn Intrinsic] {
         &defs::ActiveDataStart,
         &defs::ActiveDataLen,
         &defs::MemSize,
+        &defs::Memcpy,
+        &defs::WriteStr,
+        &defs::ReadStr,
         &defs::StrLen,
         &defs::StrAddr,
         &defs::StrContains,
@@ -48,11 +49,13 @@ pub fn lookup_method(receiver_ty: &DataType, name: &str) -> Option<&'static dyn 
     })
 }
 
-/// A builtin or type method's identity and type signature.
 pub trait Intrinsic: Sync {
     fn name(&self) -> &'static str;
     fn namespace(&self) -> Namespace;
     fn signature(&self) -> Signature;
+    /// How this intrinsic is lowered
+    fn definition(&self) -> Definition;
+    fn docs(&self) -> &'static str;
 }
 
 /// Where an intrinsic can be invoked from.

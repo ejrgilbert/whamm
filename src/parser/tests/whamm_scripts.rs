@@ -806,7 +806,7 @@ wasm::call:alt /
     // script
     assert_eq!(1, ast.scripts.len()); // a single script
     assert_eq!(1, ast.bound_vars.len()); // APP_MEMID
-    assert_eq!(10, ast.fns.len()); // strcmp, strcontains, mem, memcpy, mem_size, page_size, active_data_start, active_data_len, write_str, write_str
+    assert_eq!(2, ast.fns.len()); // strcmp, strcontains (all other builtins live in the intrinsic catalog)
 
     let script = ast.scripts.first().unwrap();
     assert_eq!(1, script.fns.len()); // my_func

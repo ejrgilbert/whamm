@@ -825,48 +825,6 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
 
         (fid, was_created)
     }
-
-    fn handle_special_fn_call(&mut self, target_fn_name: String, args: &[Expr]) -> bool {
-        // Args are assumed to be already folded by the pre-emit fold pass (FoldPass / WeiGenerator).
-        let _folded_args = args;
-
-        match target_fn_name.as_str() {
-            "memcpy" => self.handle_memcpy(),
-            "mem_size" => self.handle_mem_size(),
-            "write_str" => self.handle_write_str(),
-            "read_str" => self.handle_read_str(),
-            "dup_at" => unimplemented!("Function not implemented in `wei` yet: {target_fn_name}"),
-            "alt_call_by_name" | "alt_call_by_id" | "drop_args" => {
-                unimplemented!("Function not implemented in `wei` yet: {target_fn_name}")
-            }
-            _ => {
-                unreachable!(
-                    "{} Could not find handler for static function with name: {}",
-                    UNEXPECTED_ERR_MSG, target_fn_name
-                );
-            }
-        }
-    }
-
-    fn handle_memcpy(&mut self) -> bool {
-        // this is handled in the shared emitter utils
-        false
-    }
-
-    fn handle_mem_size(&mut self) -> bool {
-        // this is handled in the shared emitter utils
-        false
-    }
-
-    fn handle_write_str(&mut self) -> bool {
-        // this is handled in the shared emitter utils
-        false
-    }
-
-    fn handle_read_str(&mut self) -> bool {
-        // this is handled in the shared emitter utils
-        false
-    }
 }
 impl Emitter for ModuleEmitter<'_, '_> {
     fn reset_locals_for_probe(&mut self) {
@@ -888,16 +846,6 @@ impl Emitter for ModuleEmitter<'_, '_> {
     }
 
     fn emit_stmt(&mut self, stmt: &Statement, err: &mut ErrorGen) -> bool {
-        if let Some(call) = crate::emitter::utils::as_compiler_static_stmt_call(stmt, self.table) {
-            // Args is a borrow of the stmt; clone to avoid double-borrow with
-            // `self.handle_special_fn_call(&mut self, ...)` below.
-            let args = call.args.to_vec();
-            if self.handle_special_fn_call(call.fn_name, &args) {
-                return true;
-            }
-        }
-
-        // everything else can be emitted as normal!
         let mut ctx = EmitCtx::new(
             self.table,
             self.mem_allocator,

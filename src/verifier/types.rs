@@ -616,7 +616,6 @@ pub enum Record {
     Whamm {
         fns: Vec<usize>,
         globals: Vec<usize>,
-        type_utils: HashMap<DataType, usize>, // points to a Record::Library
         scripts: Vec<usize>,
     },
     Script {

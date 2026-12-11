@@ -5,6 +5,7 @@ use crate::emitter::rewriting::rules::APP_BYTES_VAR_NAME;
 use crate::generator::analysis_visitor::AnalysisVisitor;
 use crate::generator::ast::{Probe, ScopeDecls, Script, StackReq, WhammParam, WhammParams};
 use crate::lang_features::report_vars::{BytecodeLoc, LocationData, Metadata as ReportMetadata};
+use crate::parser::intrinsics;
 use crate::parser::provider_handler::{
     BoundVar, Event, ModeKind, Package, Probe as ParserProbe, Provider,
 };
@@ -327,20 +328,20 @@ impl<'a> MetadataCollector<'a> {
                         (def, ret_ty, StackReq::None, None, true, is_static)
                     }
                     CallKind::TypeUtil {
-                        rec_id,
                         receiver_var,
                         receiver_ty,
                         receiver_def,
                     } => {
-                        let Some(Record::LibFn { results, def, .. }) =
-                            self.table.get_record(*rec_id).cloned()
+                        let Some(intrinsic) = intrinsics::lookup_method(receiver_ty, &fn_name)
                         else {
                             self.err.add_internal_error(
-                                &format!("{UNEXPECTED_ERR_MSG} CallKind::TypeUtil resolved to non-LibFn record"),
+                                &format!("{UNEXPECTED_ERR_MSG} CallKind::TypeUtil resolved to unknown method `{fn_name}`"),
                                 expr.loc(),
                             );
                             return expr.clone();
                         };
+                        let def = intrinsic.definition();
+                        let ret_ty = intrinsic.signature().ret.resolve();
                         // Type-util-specific bookkeeping
                         if fn_name == "contains" {
                             self.used_bound_fns
@@ -359,12 +360,25 @@ impl<'a> MetadataCollector<'a> {
                         {
                             self.push_metadata(receiver_var, receiver_ty);
                         }
-                        let Some(ret_ty) =
-                            single_result_ty(&results, &fn_name, expr.loc(), self.err)
-                        else {
+                        (def, ret_ty, StackReq::None, None, false, false)
+                    }
+                    CallKind::Intrinsic { name } => {
+                        let Some(intrinsic) = intrinsics::lookup_global(name) else {
+                            self.err.add_internal_error(
+                                &format!("{UNEXPECTED_ERR_MSG} CallKind::Intrinsic resolved to unknown builtin `{name}`"),
+                                expr.loc(),
+                            );
                             return expr.clone();
                         };
-                        (def, ret_ty, StackReq::None, None, false, false)
+                        let sig = intrinsic.signature();
+                        (
+                            intrinsic.definition(),
+                            sig.ret.resolve(),
+                            sig.req_args,
+                            None,
+                            false,
+                            false,
+                        )
                     }
                     CallKind::Global { rec_id, context } => {
                         let Some(Record::Fn {
