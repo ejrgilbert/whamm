@@ -417,8 +417,8 @@ impl<'a, 'ir> ExprFolder<'a, 'ir> {
                                 }),
                                 args: vec![lhs, rhs],
                                 kind: CallKind::Intrinsic {
-                                name: "strcmp".to_string(),
-                            },
+                                    name: "strcmp".to_string(),
+                                },
                                 loc: None,
                             }),
                             done_on: Some(DataType::I32),

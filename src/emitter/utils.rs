@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 use crate::common::error::ErrorGen;
 use crate::common::instr::whamm_inserted_name;
+use crate::emitter::intrinsics::{emit_intrinsic, handle_type_utils_call};
 use crate::emitter::locals_tracker::LocalsTracker;
 use crate::emitter::memory_allocator::MemoryAllocator;
 use crate::emitter::tag_handler::get_tag_for;
@@ -8,7 +9,6 @@ use crate::emitter::InjectStrategy;
 use crate::generator::ast::Probe;
 use crate::lang_features::libraries::core::maps::map_adapter::{MapLibAdapter, MAP_LIB_MEM_OFFSET};
 use crate::lang_features::libraries::core::utils::utils_adapter::UtilsAdapter;
-use crate::emitter::intrinsics::{emit_intrinsic, handle_type_utils_call};
 use crate::parser::intrinsics;
 use crate::parser::types::{
     BinOp, Block, CallKind, DataType, Definition, Expr, Location, NumLit, Statement, UnOp, Value,
