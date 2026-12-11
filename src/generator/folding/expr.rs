@@ -6,7 +6,6 @@ use crate::emitter::rewriting::rules::data_segments::{
     get_active_data_len, get_active_data_start, get_page_size_of, mem_id_exists,
 };
 use crate::lang_features::libraries::registry::WasmRegistry;
-use crate::lang_features::intrinsics::strings::StringUtils;
 use crate::parser::intrinsics::{
     ActiveDataLen, ActiveDataStart, BytesAddr, BytesLen, Intrinsic, MemSize, Memid, Namespace,
     PageSize, ReceiverClass, StrAddr, StrContains, StrEndsWith, StrLen, StrStartsWith,
@@ -2113,7 +2112,7 @@ impl FoldMethod for StrLen {
         _err: &mut ErrorGen,
     ) -> Expr {
         Expr::Primitive {
-            val: Value::gen_u32(StringUtils::len(receiver)),
+            val: Value::gen_u32(StrFold::len(receiver)),
             loc: loc.clone(),
         }
     }
@@ -2128,7 +2127,7 @@ impl FoldMethod for StrAddr {
         loc: &Option<Location>,
         err: &mut ErrorGen,
     ) -> Expr {
-        let res = match StringUtils::addr(receiver, folder.emitted_strings) {
+        let res = match StrFold::addr(receiver, folder.emitted_strings) {
             Some(res) => res,
             None => {
                 err.add_internal_error(
@@ -2155,7 +2154,7 @@ impl FoldMethod for StrContains {
         _err: &mut ErrorGen,
     ) -> Expr {
         Expr::Primitive {
-            val: Value::gen_bool(StringUtils::contains(receiver, args)),
+            val: Value::gen_bool(StrFold::contains(receiver, args)),
             loc: loc.clone(),
         }
     }
@@ -2171,7 +2170,7 @@ impl FoldMethod for StrStartsWith {
         _err: &mut ErrorGen,
     ) -> Expr {
         Expr::Primitive {
-            val: Value::gen_bool(StringUtils::starts_with(receiver, args)),
+            val: Value::gen_bool(StrFold::starts_with(receiver, args)),
             loc: loc.clone(),
         }
     }
@@ -2187,9 +2186,43 @@ impl FoldMethod for StrEndsWith {
         _err: &mut ErrorGen,
     ) -> Expr {
         Expr::Primitive {
-            val: Value::gen_bool(StringUtils::ends_with(receiver, args)),
+            val: Value::gen_bool(StrFold::ends_with(receiver, args)),
             loc: loc.clone(),
         }
+    }
+}
+
+struct StrFold;
+impl StrFold {
+    fn get_str(s: &Value) -> &str {
+        let Value::Str { val: s } = s else {
+            unreachable!("Should have gotten a string value for the variable.")
+        };
+        s
+    }
+    /// Returns the address of the string in memory, or `None` if the string
+    /// has not been emitted into the data section yet.
+    fn addr(s: &Value, emitted_strings: &HashMap<String, StringAddr>) -> Option<u32> {
+        let s = Self::get_str(s);
+        emitted_strings
+            .get(&s.to_string())
+            .map(|addr| addr.mem_offset as u32)
+    }
+    /// Returns the length of the string, in bytes.
+    fn len(s: &Value) -> u32 {
+        Self::get_str(s).len() as u32
+    }
+    /// Whether the given pattern matches a prefix of this string.
+    fn starts_with(s: &Value, args: &[Value]) -> bool {
+        Self::get_str(s).starts_with(Self::get_str(args.first().unwrap()))
+    }
+    /// Whether the given pattern matches a suffix of this string.
+    fn ends_with(s: &Value, args: &[Value]) -> bool {
+        Self::get_str(s).ends_with(Self::get_str(args.first().unwrap()))
+    }
+    /// Whether the given pattern matches a sub-slice of this string.
+    fn contains(s: &Value, args: &[Value]) -> bool {
+        Self::get_str(s).contains(Self::get_str(args.first().unwrap()))
     }
 }
 
