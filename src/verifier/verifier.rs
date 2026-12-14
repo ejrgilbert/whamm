@@ -6,8 +6,8 @@ use crate::parser::intrinsics::{self, ParamTy};
 use crate::parser::provider_handler::{Event, Package, Probe, Provider};
 use crate::parser::types::Definition::{CompilerDynamic, CompilerStatic};
 use crate::parser::types::{
-    BinOp, Block, CallKind, DataType, Definition, Expr, Fn, Group, Location, NumLit, Script,
-    Statement, UnOp, Value, Whamm, WhammVisitorMut,
+    Annotation, BinOp, Block, CallKind, DataType, Definition, Expr, Fn, Group, Location, NumLit,
+    Script, Statement, UnOp, Value, Whamm, WhammVisitorMut,
 };
 use crate::verifier::builder_visitor::SymbolTableBuilder;
 use crate::verifier::types::{FoldClass, Record, SymbolTable, ValueLiveness};
@@ -189,6 +189,40 @@ impl LiteralClass {
     }
 }
 
+struct Operand<'e> {
+    expr: &'e mut Expr,
+    ty: DataType,
+    loc: Option<LineColLocation>,
+}
+
+struct CalleeSig {
+    params: Vec<Option<DataType>>,
+    ret_ty: InferTy,
+    def: Definition,
+    runnable_in_report_decl_init: bool,
+    loc: Option<Location>,
+}
+
+enum Coerce<'a> {
+    /// A generic operand labelled in the message (`value`/`key`/`val`).
+    Labeled(&'a str),
+    /// The `i`th argument of a call.
+    FnArg(usize),
+    /// The right-hand side of an assignment (`expected` = lhs, `actual` = rhs).
+    Assign,
+}
+impl Coerce<'_> {
+    fn mismatch(&self, expected: &DataType, actual: &DataType) -> String {
+        match self {
+            Coerce::Labeled(l) => format!(
+                "Type Mismatch, expected {l} type: {expected:?}, actual {l} type: {actual:?}"
+            ),
+            Coerce::FnArg(i) => format!("Expected type {expected:?} param {i}, got {actual:?}"),
+            Coerce::Assign => format!("Type Mismatch, lhs:{expected:?}, rhs:{actual:?}"),
+        }
+    }
+}
+
 struct TypeChecker<'a> {
     table: &'a mut SymbolTable,
     err: &'a mut ErrorGen,
@@ -201,10 +235,6 @@ struct TypeChecker<'a> {
 
     // shadowing vars already reported for current probe
     reported_bound_var_shadows: HashSet<String>,
-
-    // bookkeeping for casting
-    curr_loc: Option<Location>,
-
     // holds the declared constraint (the contract)
     type_param_constraints: HashMap<String, GenericConstraint>,
     // accumulates the tightest constraint each var actually needs from its usage in the body
@@ -223,11 +253,77 @@ impl<'a> TypeChecker<'a> {
             has_reports: false,
             rule_tracker: RuleTracker::default(),
             reported_bound_var_shadows: HashSet::default(),
-            curr_loc: None,
             type_param_constraints: HashMap::default(),
             type_param_effective: HashMap::default(),
         }
     }
+    fn error<S: Spanned + ?Sized>(&mut self, msg: impl Into<String>, at: &S) {
+        self.err.type_check_error(msg.into(), &at.line_col());
+    }
+    fn warn<S: Spanned + ?Sized>(&mut self, msg: impl Into<String>, at: &S) {
+        self.err.add_typecheck_warn(msg.into(), at.line_col());
+    }
+
+    /// Reconcile `expr`'s `actual` type `expected` type.
+    fn coerce<S: Spanned + ?Sized>(
+        &mut self,
+        expr: &mut Expr,
+        expected: &DataType,
+        actual: &DataType,
+        at: &S,
+        cause: Coerce,
+    ) -> bool {
+        if expected == actual {
+            return true;
+        }
+        if expected.can_implicitly_cast() && actual.can_implicitly_cast() {
+            match expr.implicit_cast(expected) {
+                Ok(_) => true,
+                Err(msg) => {
+                    self.error(msg, at);
+                    false
+                }
+            }
+        } else {
+            self.error(cause.mismatch(expected, actual), at);
+            false
+        }
+    }
+    fn as_map<S: Spanned + ?Sized>(
+        &mut self,
+        ty: DataType,
+        at: &S,
+    ) -> Option<(Box<DataType>, Box<DataType>)> {
+        if let DataType::Map { key_ty, val_ty } = ty {
+            Some((key_ty, val_ty))
+        } else {
+            self.error("Expected Map type".to_string(), at);
+            None
+        }
+    }
+
+    /// Resolve a map variable to its `(key, value)` element types. Returns `None`
+    /// (the sub-diagnostic having already been emitted) if it isn't a known map.
+    fn resolve_map(
+        &mut self,
+        map: &str,
+        loc: &Option<Location>,
+    ) -> Option<(Box<DataType>, Box<DataType>)> {
+        let map_ty = self.lookup_var_type(map, loc).known()?;
+        self.as_map(map_ty, loc)
+    }
+
+    fn require_bool(&mut self, expr: &mut Expr, what: &str) {
+        if let InferTy::Known(ty) = self.synth(expr) {
+            if ty != DataType::Boolean {
+                self.error(
+                    format!("{what} must be of type boolean, found {ty:?}"),
+                    &*expr,
+                );
+            }
+        }
+    }
+
     fn add_local(
         &mut self,
         ty: DataType,
@@ -275,9 +371,9 @@ impl<'a> TypeChecker<'a> {
             Some(ValueLiveness::ProbeLocal)
         );
         if self.restrict_probe_local_state && reads_probe_local_value {
-            self.err.type_check_error(
+            self.error(
                 "Cannot use the probe-local state to initialize this variable with special scoping. Hint: split out the variable's initialization from the declaration.".to_string(),
-                &loc.clone().map(|l| l.line_col),
+                loc,
             );
         }
     }
@@ -304,10 +400,7 @@ impl<'a> TypeChecker<'a> {
                 return InferTy::Known(ty.clone());
             }
         }
-        self.err.type_check_error(
-            format!("`{name}` not found in symbol table"),
-            &loc.clone().map(|l| l.line_col),
-        );
+        self.error(format!("`{name}` not found in symbol table"), loc);
         InferTy::Error
     }
 
@@ -327,82 +420,71 @@ impl<'a> TypeChecker<'a> {
     /// `cast_to` is the assignment target type when this expression is the RHS of an assignment,
     /// or `None` when there is no assignment context (e.g. a standalone expression or the RHS is
     /// already wrapped in an explicit cast that handles the coercion).
-    #[allow(clippy::too_many_arguments)]
     fn check_arithmetic_binop(
         &mut self,
-        lhs: &mut Expr,
-        rhs: &mut Expr,
-        lhs_ty: DataType,
-        rhs_ty: DataType,
+        lhs: Operand,
+        rhs: Operand,
         cast_to: Option<&DataType>,
-        full_line_col: &Option<LineColLocation>,
-        rhs_line_col: &Option<LineColLocation>,
     ) -> InferTy {
-        if !lhs_ty.is_numeric() {
-            self.err.type_check_error(
-                format!("Arithmetic operation not allowed on non-numeric type: {lhs_ty}"),
-                full_line_col,
+        let full = span(&lhs.loc, &rhs.loc);
+        if !lhs.ty.is_numeric() {
+            self.error(
+                format!(
+                    "Arithmetic operation not allowed on non-numeric type: {}",
+                    lhs.ty
+                ),
+                &full,
             );
             return InferTy::Error;
         }
 
+        let label = Coerce::Labeled("value");
         if let Some(exp_ty) = cast_to {
             // Guided by assignment target: try to cast operands toward exp_ty.
-            if *exp_ty == lhs_ty {
-                if lhs_ty == rhs_ty {
-                    return InferTy::Known(lhs_ty);
-                } else if attempt_implicit_cast(
-                    rhs,
-                    exp_ty,
-                    &rhs_ty,
-                    full_line_col,
-                    "value",
-                    self.err,
-                ) {
+            if *exp_ty == lhs.ty {
+                if lhs.ty == rhs.ty {
+                    return InferTy::Known(lhs.ty);
+                } else if self.coerce(rhs.expr, exp_ty, &rhs.ty, &full, label) {
                     return InferTy::Known(exp_ty.clone());
                 }
-            } else if attempt_implicit_cast(lhs, exp_ty, &lhs_ty, full_line_col, "value", self.err)
-            {
+            } else if self.coerce(lhs.expr, exp_ty, &lhs.ty, &full, label) {
                 return InferTy::Known(exp_ty.clone());
             }
-        } else if lhs_ty == rhs_ty
-            || attempt_implicit_cast(rhs, &lhs_ty, &rhs_ty, rhs_line_col, "value", self.err)
-        {
+        } else if lhs.ty == rhs.ty || self.coerce(rhs.expr, &lhs.ty, &rhs.ty, &rhs.loc, label) {
             // No assignment context: operands just need to be mutually compatible.
-            return InferTy::Known(lhs_ty);
+            return InferTy::Known(lhs.ty);
         }
         InferTy::Error
     }
 
     /// Shared type-checking logic for integer-only binary ops: LShift, RShift, BitAnd, BitOr, BitXor.
     /// `op_name` is used in the error message when a float operand is detected.
-    fn check_integer_binop(
-        &mut self,
-        op_name: &str,
-        rhs: &mut Expr,
-        lhs_ty: DataType,
-        rhs_ty: DataType,
-        full_line_col: &Option<LineColLocation>,
-        rhs_line_col: &Option<LineColLocation>,
-    ) -> InferTy {
-        if matches!(lhs_ty, DataType::F32 | DataType::F64) {
-            self.err.type_check_error(
-                format!("{op_name} operation not allowed on type: {lhs_ty}"),
-                full_line_col,
+    fn check_integer_binop(&mut self, op_name: &str, lhs: Operand, rhs: Operand) -> InferTy {
+        let full = span(&lhs.loc, &rhs.loc);
+        if matches!(lhs.ty, DataType::F32 | DataType::F64) {
+            self.error(
+                format!("{op_name} operation not allowed on type: {}", lhs.ty),
+                &full,
             );
             return InferTy::Error;
         }
 
-        if lhs_ty.is_numeric()
-            && (lhs_ty == rhs_ty
-                || attempt_implicit_cast(rhs, &lhs_ty, &rhs_ty, rhs_line_col, "value", self.err))
+        if lhs.ty.is_numeric()
+            && (lhs.ty == rhs.ty
+                || self.coerce(
+                    rhs.expr,
+                    &lhs.ty,
+                    &rhs.ty,
+                    &rhs.loc,
+                    Coerce::Labeled("value"),
+                ))
         {
-            return InferTy::Known(lhs_ty);
+            return InferTy::Known(lhs.ty);
         }
-        if !lhs_ty.is_numeric() {
-            self.err.type_check_error(
-                format!("{op_name} operation not allowed on type: {lhs_ty}"),
-                full_line_col,
+        if !lhs.ty.is_numeric() {
+            self.error(
+                format!("{op_name} operation not allowed on type: {}", lhs.ty),
+                &full,
             );
         }
         InferTy::Error
@@ -413,19 +495,23 @@ impl<'a> TypeChecker<'a> {
     /// `require_ordered` adds a `lhs_ty.can_implicitly_cast()` guard (used for GT/LT/GE/LE).
     fn check_comparison_binop(
         &mut self,
-        rhs: &mut Expr,
-        lhs_ty: DataType,
-        rhs_ty: DataType,
-        rhs_line_col: &Option<LineColLocation>,
+        lhs: Operand,
+        rhs: Operand,
         require_ordered: bool,
     ) -> InferTy {
         let types_compatible = if require_ordered {
-            lhs_ty == rhs_ty && lhs_ty.can_implicitly_cast()
+            lhs.ty == rhs.ty && lhs.ty.can_implicitly_cast()
         } else {
-            lhs_ty == rhs_ty
+            lhs.ty == rhs.ty
         };
         if types_compatible
-            || attempt_implicit_cast(rhs, &lhs_ty, &rhs_ty, rhs_line_col, "value", self.err)
+            || self.coerce(
+                rhs.expr,
+                &lhs.ty,
+                &rhs.ty,
+                &rhs.loc,
+                Coerce::Labeled("value"),
+            )
         {
             InferTy::Known(DataType::Boolean)
         } else {
@@ -434,21 +520,14 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Type-check a binary operation where at least one operand is a type parameter.
-    fn check_typeparam_binop(
-        &mut self,
-        op: &BinOp,
-        lhs_ty: &DataType,
-        rhs_ty: &DataType,
-        lhs: &Expr,
-        rhs: &Expr,
-        loc: &Option<LineColLocation>,
-    ) -> InferTy {
+    fn check_typeparam_binop(&mut self, op: &BinOp, lhs: Operand, rhs: Operand) -> InferTy {
+        let loc = span(&lhs.loc, &rhs.loc);
         // Logical operators need boolean operands; a numeric type parameter can't be one.
         if matches!(op, BinOp::And | BinOp::Or) {
-            self.err.type_check_error(
+            self.error(
                 "Logical operators require boolean operands, but a type parameter is not boolean"
                     .to_owned(),
-                loc,
+                &loc,
             );
             return InferTy::Error;
         }
@@ -456,27 +535,27 @@ impl<'a> TypeChecker<'a> {
         let req = GenericConstraint::from_op_requirement(op);
 
         // Identify the governing type parameter and reconcile the two operands.
-        let tp_name = match (as_typeparam(lhs_ty), as_typeparam(rhs_ty)) {
+        let tp_name = match (as_typeparam(&lhs.ty), as_typeparam(&rhs.ty)) {
             (Some(a), Some(b)) => {
                 if a != b {
-                    self.err.type_check_error(
+                    self.error(
                         format!(
                             "Cannot combine distinct type parameters `{a}` and `{b}` in one operation. Hint: reuse the same type parameter if these operands must share a type."
                         ),
-                        loc,
+                        &loc,
                     );
                     return InferTy::Error;
                 }
                 a.to_string()
             }
             (Some(a), None) => {
-                if !self.reconcile_typeparam_literal(a, rhs, rhs_ty, loc) {
+                if !self.reconcile_typeparam_literal(a, rhs.expr, &rhs.ty, &loc) {
                     return InferTy::Error;
                 }
                 a.to_string()
             }
             (None, Some(b)) => {
-                if !self.reconcile_typeparam_literal(b, lhs, lhs_ty, loc) {
+                if !self.reconcile_typeparam_literal(b, lhs.expr, &lhs.ty, &loc) {
                     return InferTy::Error;
                 }
                 b.to_string()
@@ -486,7 +565,7 @@ impl<'a> TypeChecker<'a> {
             }
         };
 
-        self.record_type_param_requirement(&tp_name, &req, loc);
+        self.record_type_param_requirement(&tp_name, &req, &loc);
 
         match op {
             BinOp::EQ | BinOp::NE | BinOp::GT | BinOp::LT | BinOp::GE | BinOp::LE => {
@@ -526,7 +605,7 @@ impl<'a> TypeChecker<'a> {
                 {
                     return true;
                 }
-                self.err.type_check_error(
+                self.error(
                     format!(
                         "Cannot combine type parameter `{tp}` (which may be an integer type) with a float literal. Hint: declare `{tp}: float`, or use an integer literal."
                     ),
@@ -535,7 +614,7 @@ impl<'a> TypeChecker<'a> {
                 false
             }
             LiteralClass::NotLiteral => {
-                self.err.type_check_error(
+                self.error(
                     format!(
                         "Cannot combine type parameter `{tp}` with concrete type `{operand_ty}`. Hint: add an explicit cast to bridge them, e.g. `(<operand> as {tp})`."
                     ),
@@ -550,11 +629,11 @@ impl<'a> TypeChecker<'a> {
     /// Enforces the declared constraint as a contract (hard error if a class-declared var
     /// cannot satisfy the operator across its whole declared set) and tightens the var's
     /// effective constraint (`Top`-declared vars are inferred from usage).
-    fn record_type_param_requirement(
+    fn record_type_param_requirement<S: Spanned + ?Sized>(
         &mut self,
         name: &str,
         req: &GenericConstraint,
-        loc: &Option<LineColLocation>,
+        loc: &S,
     ) {
         let declared = self
             .type_param_constraints
@@ -565,7 +644,7 @@ impl<'a> TypeChecker<'a> {
         // A class-declared var is a contract: it must satisfy the operator for every
         // type in its declared set. `Top` means "infer", so it is exempt.
         if declared != GenericConstraint::Top && declared.meet(req) != Some(declared.clone()) {
-            self.err.type_check_error(
+            self.error(
                 format!(
                     "Type parameter `{name}` is declared `{declared}`, but this operation requires `{req}`. Hint: declare `{name}: {req}`."
                 ),
@@ -584,7 +663,7 @@ impl<'a> TypeChecker<'a> {
                 self.type_param_effective.insert(name.to_string(), m);
             }
             None => {
-                self.err.type_check_error(
+                self.error(
                     format!("Conflicting type requirements for type parameter `{name}`."),
                     loc,
                 );
@@ -592,16 +671,21 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Type-check a value literal with an optional coercion target.
-    /// When `cast_to` is `Some(ty)`, tries to implicitly cast the literal to `ty`.
+    /// Type-check a value literal against an expectation.
+    /// When `exp` is `Some(ty)`, tries to implicitly cast the literal to `ty`.
     /// When `None`, returns the literal's native type unchanged.
-    fn check_value(&mut self, val: &mut Value, cast_to: Option<&DataType>) -> InferTy {
+    fn check_value(
+        &mut self,
+        val: &mut Value,
+        exp: Option<&DataType>,
+        loc: &Option<Location>,
+    ) -> InferTy {
         match val {
             Value::NumericLiteral { raw, fmt, token } => {
-                // When the cast target is a type parameter, resolve the literal to a default
+                // When the expected type is a type parameter, resolve the literal to a default
                 // concrete type as if no target were given. The per-site monomorphizer
                 // re-casts this literal to each concrete type.
-                let cast_to = match cast_to {
+                let cast_to = match exp {
                     Some(DataType::TypeParam(_)) => None,
                     other => other,
                 };
@@ -610,10 +694,9 @@ impl<'a> TypeChecker<'a> {
                 let resolved_ty = if let Some(exp_ty) = cast_to {
                     if let Some((min, max)) = exp_ty.int_bounds() {
                         if *raw < min || *raw > max {
-                            let loc = self.curr_loc.as_ref().map(|loc| loc.line_col.clone());
-                            self.err.type_check_error(
+                            self.error(
                                 format!("CastError: The value `{raw}` overflows for the type `{exp_ty}`. Please add an explicit cast."),
-                                &loc,
+                                loc,
                             );
                             return InferTy::Error;
                         }
@@ -637,29 +720,27 @@ impl<'a> TypeChecker<'a> {
                         InferTy::Known(resolved_ty)
                     }
                     None => {
-                        let loc = self.curr_loc.as_ref().map(|loc| loc.line_col.clone());
-                        self.err.type_check_error(
+                        self.error(
                             format!(
                                 "TypeError: Cannot resolve numeric literal to type {resolved_ty}"
                             ),
-                            &loc,
+                            loc,
                         );
                         InferTy::Error
                     }
                 }
             }
             Value::Number { .. } | Value::Boolean { .. } => {
-                if let Some(exp_ty) = cast_to {
+                if let Some(exp_ty) = exp {
                     let exp_ty = if let DataType::Tuple { ty_info } = exp_ty {
                         // We're visiting a tuple element; the caller passes the element type directly.
                         // If somehow we still get a Tuple here, guard against it.
                         if let Some(ty) = ty_info.first() {
                             ty
                         } else {
-                            let loc = self.curr_loc.as_ref().map(|loc| loc.line_col.clone());
-                            self.err.type_check_error(
+                            self.error(
                                 "TypeError: Tuple value at this location exceeded the expected tuple length.".to_string(),
-                                &loc,
+                                loc,
                             );
                             return InferTy::Error;
                         }
@@ -677,10 +758,9 @@ impl<'a> TypeChecker<'a> {
                         match val.implicit_cast(exp_ty) {
                             Ok(_) => val.ty().into(),
                             Err(msg) => {
-                                let loc = self.curr_loc.as_ref().map(|loc| loc.line_col.clone());
-                                self.err.type_check_error(
+                                self.error(
                                     format!("CastError: Cannot implicitly cast {msg}. Please add an explicit cast."),
-                                    &loc,
+                                    loc,
                                 );
                                 InferTy::Error
                             }
@@ -692,7 +772,7 @@ impl<'a> TypeChecker<'a> {
                 val.ty().into()
             }
             Value::Tuple { ty, vals } => {
-                let cast_to_elems: Option<&Vec<DataType>> = match cast_to {
+                let cast_to_elems: Option<&Vec<DataType>> = match exp {
                     Some(DataType::Tuple { ty_info }) => Some(ty_info),
                     _ => None,
                 };
@@ -700,20 +780,19 @@ impl<'a> TypeChecker<'a> {
                 for (index, val) in vals.iter_mut().enumerate() {
                     let elem_cast_to = cast_to_elems.and_then(|tys| {
                         if index >= tys.len() {
-                            let loc = self.curr_loc.as_ref().map(|l| l.line_col.clone());
-                            self.err.type_check_error(
+                            self.error(
                                 format!(
                                     "TypeError: Tuple value at this location exceeded the expected tuple length of: {}.",
                                     tys.len()
                                 ),
-                                &loc,
+                                loc,
                             );
                             None
                         } else {
                             Some(&tys[index])
                         }
                     });
-                    match self.visit_expr_impl(val, elem_cast_to) {
+                    match self.check_expr(val, elem_cast_to) {
                         InferTy::Known(t) => tys.push(t),
                         InferTy::Error => return InferTy::Error,
                     }
@@ -748,7 +827,7 @@ impl<'a> TypeChecker<'a> {
                 .map(|t| t.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.err.type_check_error(
+            self.error(
                 format!("no matching signature for `{fn_name}` with argument types ({arg_tys})"),
                 call_loc,
             );
@@ -760,14 +839,12 @@ impl<'a> TypeChecker<'a> {
                 if let Some(Some(actual)) = actual_param_tys.get(i) {
                     if expected != actual {
                         let arg = args.get_mut(i).unwrap();
-                        let arg_loc = arg.loc().clone().unwrap();
-                        attempt_implicit_cast(
+                        self.coerce(
                             arg,
                             expected,
                             actual,
-                            &Some(arg_loc.line_col),
-                            "value",
-                            self.err,
+                            &arg.line_col(),
+                            Coerce::Labeled("value"),
                         );
                     }
                 }
@@ -776,12 +853,275 @@ impl<'a> TypeChecker<'a> {
         InferTy::Known(sig.ret.resolve())
     }
 
-    fn visit_expr_impl(&mut self, expr: &mut Expr, cast_to: Option<&DataType>) -> InferTy {
-        match expr {
-            Expr::Primitive { val, loc } => {
-                self.curr_loc = loc.clone();
-                self.check_value(val, cast_to)
+    /// Resolve a call's `CallKind` from its obj-receiver; `None` (with a diagnostic) on failure.
+    fn resolve_call_kind(
+        &mut self,
+        obj_receiver: Option<String>,
+        fn_name: &str,
+        annotation: Option<Annotation>,
+        loc: &Option<Location>,
+    ) -> Option<CallKind> {
+        match obj_receiver {
+            Some(obj_name) => {
+                let obj_rec = self
+                    .table
+                    .lookup(&obj_name)
+                    .and_then(|id| self.table.get_record(id))
+                    .cloned();
+                match obj_rec {
+                    Some(Record::Library { fns, .. }) => {
+                        let Some(rec_id) = fns.get(fn_name).copied() else {
+                            self.error("Could not find function for the invocation", loc);
+                            return None;
+                        };
+                        Some(CallKind::Lib {
+                            rec_id,
+                            lib_name: obj_name,
+                            annotation,
+                        })
+                    }
+                    Some(Record::Var {
+                        ty, def: var_def, ..
+                    }) => {
+                        // Receiver of a type-util method (e.g. `s.len()`).
+                        // Check if called in an invalid var init context.
+                        self.reject_probe_local_read_in_persistent_init(&obj_name, loc);
+                        if intrinsics::lookup_method(&ty, fn_name).is_none() {
+                            self.error("Could not find function for the invocation", loc);
+                            return None;
+                        }
+                        Some(CallKind::TypeUtil {
+                            receiver_var: obj_name,
+                            receiver_ty: ty,
+                            receiver_def: var_def,
+                        })
+                    }
+                    _ => {
+                        self.error(
+                            format!("Could not find variable `{obj_name}` that this function was called on"),
+                            loc,
+                        );
+                        None
+                    }
+                }
             }
+            None => {
+                if intrinsics::lookup_global(fn_name).is_some() {
+                    Some(CallKind::Intrinsic {
+                        name: fn_name.to_string(),
+                    })
+                } else {
+                    let (rec_id_opt, _, context) = self.table.lookup_with_context(fn_name);
+                    let Some(rec_id) = rec_id_opt
+                        .filter(|id| matches!(self.table.get_record(*id), Some(Record::Fn { .. })))
+                    else {
+                        self.error(format!("No function named `{fn_name}` is in scope"), loc);
+                        return None;
+                    };
+                    Some(CallKind::Global { rec_id, context })
+                }
+            }
+        }
+    }
+
+    /// Build the callee's signature; `None` if the backing record is missing.
+    fn callee_signature(
+        &mut self,
+        kind: &CallKind,
+        intrinsic: Option<&'static dyn intrinsics::Intrinsic>,
+    ) -> Option<CalleeSig> {
+        if let Some(intrinsic) = intrinsic {
+            let sig = intrinsic.signature();
+            let params = sig
+                .params
+                .iter()
+                .map(|p| match &p.ty {
+                    ParamTy::Exact(t) => Some(t.clone()),
+                    ParamTy::Constrained(_) => None,
+                })
+                .collect();
+            return Some(CalleeSig {
+                params,
+                ret_ty: InferTy::Known(sig.ret.resolve()),
+                def: intrinsic.definition(),
+                runnable_in_report_decl_init: sig.runnable_in_report_decl_init,
+                loc: None,
+            });
+        }
+
+        let rec_id = match kind {
+            CallKind::Global { rec_id, .. } | CallKind::Lib { rec_id, .. } => *rec_id,
+            _ => unreachable!("record-backed call expected here"),
+        };
+        let rec = self.table.get_record(rec_id)?;
+        match rec {
+            Record::Fn {
+                params,
+                ret_ty,
+                runnable_in_report_decl_init,
+                def,
+                loc,
+                ..
+            } => {
+                let mut expected_param_tys = vec![];
+                for param in params {
+                    if let Some(Record::Var { ty, .. }) = self.table.get_record(*param) {
+                        expected_param_tys.push(Some(ty.clone()));
+                    }
+                }
+                Some(CalleeSig {
+                    params: expected_param_tys,
+                    ret_ty: InferTy::Known(ret_ty.clone()),
+                    def: *def,
+                    runnable_in_report_decl_init: *runnable_in_report_decl_init,
+                    loc: loc.clone(),
+                })
+            }
+            Record::LibFn {
+                name,
+                params,
+                results,
+                def,
+                loc,
+                ..
+            } => {
+                let ret_ty = if results.len() > 1 {
+                    let qualifier = kind.obj_prefix().unwrap_or("<unknown>");
+                    // `rec` holds a live immutable borrow of `self.table`, so emit
+                    // via the `self.err` field directly (disjoint borrow).
+                    self.err.type_check_error(
+                        format!(
+                            "library functions with multiple return values are not supported: {qualifier}.{name}"
+                        ),
+                        &loc.line_col(),
+                    );
+                    InferTy::Error
+                } else if results.is_empty() {
+                    InferTy::Known(DataType::empty_tuple())
+                } else {
+                    InferTy::Known(results.first().unwrap().clone())
+                };
+                let expected_param_tys = params.iter().map(|p| Some(p.clone())).collect();
+                Some(CalleeSig {
+                    params: expected_param_tys,
+                    ret_ty,
+                    def: *def,
+                    runnable_in_report_decl_init: true,
+                    loc: loc.clone(),
+                })
+            }
+            other => {
+                panic!("Got unexpected record type: {:?}", other)
+            }
+        }
+    }
+
+    /// Call context checks: `@static`-ness and whether the call is allowed in this scope.
+    fn check_call_context(
+        &mut self,
+        kind: &CallKind,
+        annotation_is_static: bool,
+        sig: &CalleeSig,
+        fn_name: &str,
+    ) {
+        if matches!(kind, CallKind::Global { .. } | CallKind::Intrinsic { .. })
+            && annotation_is_static
+            && sig.def != CompilerStatic
+        {
+            self.error(
+                format!(
+                    "`@static` requires a statically-definable function; `{fn_name}` cannot be evaluated at compile time"
+                ),
+                &sig.loc,
+            );
+        }
+
+        if matches!(kind, CallKind::Global { .. })
+            && self.in_script_global
+            && !(sig.def == CompilerDynamic || sig.def == CompilerStatic)
+        {
+            //check if in global state and if is_comp_defined is false --> not allowed if both are the case
+            self.error(
+                "Function calls to user def functions are not allowed in the global state of the script"
+                    .to_owned(),
+                &sig.loc,
+            );
+            //continue to check for other errors even after emitting this one
+        } else if !self.in_script_global
+            && self.restrict_probe_local_state
+            && !sig.runnable_in_report_decl_init
+        {
+            self.error(
+                "Cannot use a non-static compiler function to initialize this variable with special scoping. Hint: split out the variable's initialization from the declaration.".to_string(),
+                &sig.loc,
+            );
+        }
+    }
+
+    /// Arity + argument-type checking (with implicit coercion); returns the result type.
+    fn check_call_args(
+        &mut self,
+        sig: &CalleeSig,
+        actual_param_tys: &[Option<DataType>],
+        args: &mut [Expr],
+        intrinsic: Option<&'static dyn intrinsics::Intrinsic>,
+        fn_name: &str,
+        call_loc: &Option<LineColLocation>,
+    ) -> InferTy {
+        if sig.def != Definition::User && sig.params.len() != actual_param_tys.len() {
+            let noun = if sig.params.len() == 1 {
+                "argument"
+            } else {
+                "arguments"
+            };
+            self.error(
+                format!(
+                    "`{fn_name}` expects {} {noun}, found {}",
+                    sig.params.len(),
+                    actual_param_tys.len()
+                ),
+                call_loc,
+            );
+            return sig.ret_ty.clone();
+        }
+
+        // check against the intrinsic's signature
+        if let Some(intrinsic) = intrinsic {
+            return self.check_intrinsic_call(intrinsic, fn_name, actual_param_tys, args, call_loc);
+        }
+
+        for (i, (expected, actual)) in sig.params.iter().zip(actual_param_tys.iter()).enumerate() {
+            match (expected, actual) {
+                (Some(expected), Some(actual)) => {
+                    // if actual is a tuple, it's not structurally equal
+                    if expected != actual {
+                        let arg = args.get_mut(i).unwrap();
+                        self.coerce(arg, expected, actual, &arg.line_col(), Coerce::FnArg(i));
+                    }
+                }
+                _ => {
+                    self.error("Can't get type of argument".to_owned(), &sig.loc);
+                }
+            }
+        }
+
+        sig.ret_ty.clone()
+    }
+
+    /// Synthesize an expression's type with no coercion target (inference mode).
+    fn synth(&mut self, expr: &mut Expr) -> InferTy {
+        self.check_expr(expr, None)
+    }
+
+    /// Check an expression against an expected type (checking mode): the expected
+    /// type guides implicit coercion of the expression toward it.
+    fn check(&mut self, expr: &mut Expr, expected: &DataType) -> InferTy {
+        self.check_expr(expr, Some(expected))
+    }
+
+    fn check_expr(&mut self, expr: &mut Expr, exp: Option<&DataType>) -> InferTy {
+        match expr {
+            Expr::Primitive { val, loc } => self.check_value(val, exp, loc),
             Expr::BinOp {
                 lhs,
                 rhs,
@@ -789,27 +1129,11 @@ impl<'a> TypeChecker<'a> {
                 done_on,
                 ..
             } => {
-                let (full_line_col, rhs_line_col) = match (lhs.loc(), rhs.loc()) {
-                    (Some(lhs_loc), Some(rhs_loc)) => {
-                        let full_line_col =
-                            Location::from(&lhs_loc.line_col, &rhs_loc.line_col, None)
-                                .line_col
-                                .clone();
-                        (Some(full_line_col), Some(rhs_loc.line_col.clone()))
-                    }
-                    (Some(lhs_loc), None) => {
-                        let full_line_col =
-                            Location::from(&lhs_loc.line_col, &lhs_loc.line_col, None)
-                                .line_col
-                                .clone();
-                        (Some(full_line_col), Some(lhs_loc.line_col.clone()))
-                    }
-                    (None, Some(rhs_loc)) => (None, Some(rhs_loc.line_col.clone())),
-                    _ => (None, None),
-                };
+                let lhs_loc = lhs.line_col();
+                let rhs_loc = rhs.line_col();
                 // Comparison and logical ops produce bool regardless of context;
-                // don't propagate the outer `cast_to` target to their operands.
-                let operand_cast_to = match op {
+                // don't propagate the outer expected type to their operands.
+                let operand_exp = match op {
                     BinOp::EQ
                     | BinOp::NE
                     | BinOp::GT
@@ -818,103 +1142,61 @@ impl<'a> TypeChecker<'a> {
                     | BinOp::LE
                     | BinOp::And
                     | BinOp::Or => None,
-                    _ => cast_to,
+                    _ => exp,
                 };
-                let lhs_ty_op = self.visit_expr_impl(lhs, operand_cast_to);
-                let rhs_ty_op = self.visit_expr_impl(rhs, operand_cast_to);
+                let lhs_ty_op = self.check_expr(lhs, operand_exp);
+                let rhs_ty_op = self.check_expr(rhs, operand_exp);
                 if let (InferTy::Known(lhs_ty), InferTy::Known(rhs_ty)) = (lhs_ty_op, rhs_ty_op) {
+                    let lhs = Operand {
+                        expr: lhs.as_mut(),
+                        ty: lhs_ty,
+                        loc: lhs_loc,
+                    };
+                    let rhs = Operand {
+                        expr: rhs.as_mut(),
+                        ty: rhs_ty,
+                        loc: rhs_loc,
+                    };
                     // If a type parameter is involved, check the operator against the
                     // var's constraint rather than a concrete type (keeps the body generic).
-                    if matches!(lhs_ty, DataType::TypeParam(_))
-                        || matches!(rhs_ty, DataType::TypeParam(_))
+                    if matches!(lhs.ty, DataType::TypeParam(_))
+                        || matches!(rhs.ty, DataType::TypeParam(_))
                     {
                         // `done_on` is the operand type being operated on — the type parameter.
-                        *done_on = Some(if matches!(lhs_ty, DataType::TypeParam(_)) {
-                            lhs_ty.clone()
+                        *done_on = Some(if matches!(lhs.ty, DataType::TypeParam(_)) {
+                            lhs.ty.clone()
                         } else {
-                            rhs_ty.clone()
+                            rhs.ty.clone()
                         });
-                        return self.check_typeparam_binop(
-                            op,
-                            &lhs_ty,
-                            &rhs_ty,
-                            lhs,
-                            rhs,
-                            &full_line_col,
-                        );
+                        return self.check_typeparam_binop(op, lhs, rhs);
                     }
-                    *done_on = Some(lhs_ty.clone());
+                    *done_on = Some(lhs.ty.clone());
                     match op {
                         BinOp::Add
                         | BinOp::Subtract
                         | BinOp::Multiply
                         | BinOp::Divide
-                        | BinOp::Modulo => self.check_arithmetic_binop(
-                            lhs,
-                            rhs,
-                            lhs_ty,
-                            rhs_ty,
-                            cast_to,
-                            &full_line_col,
-                            &rhs_line_col,
-                        ),
+                        | BinOp::Modulo => self.check_arithmetic_binop(lhs, rhs, exp),
                         BinOp::And | BinOp::Or => {
-                            if lhs_ty == DataType::Boolean && rhs_ty == DataType::Boolean {
+                            if lhs.ty == DataType::Boolean && rhs.ty == DataType::Boolean {
                                 InferTy::Known(DataType::Boolean)
                             } else {
-                                self.err.type_check_error(
+                                self.error(
                                     "Different types for lhs and rhs".to_owned(),
-                                    &full_line_col,
+                                    &span(&lhs.loc, &rhs.loc),
                                 );
                                 InferTy::Error
                             }
                         }
-                        BinOp::EQ | BinOp::NE => {
-                            self.check_comparison_binop(rhs, lhs_ty, rhs_ty, &rhs_line_col, false)
-                        }
+                        BinOp::EQ | BinOp::NE => self.check_comparison_binop(lhs, rhs, false),
                         BinOp::GT | BinOp::LT | BinOp::GE | BinOp::LE => {
-                            self.check_comparison_binop(rhs, lhs_ty, rhs_ty, &rhs_line_col, true)
+                            self.check_comparison_binop(lhs, rhs, true)
                         }
-                        BinOp::LShift => self.check_integer_binop(
-                            "Left shift",
-                            rhs,
-                            lhs_ty,
-                            rhs_ty,
-                            &full_line_col,
-                            &rhs_line_col,
-                        ),
-                        BinOp::RShift => self.check_integer_binop(
-                            "Right shift",
-                            rhs,
-                            lhs_ty,
-                            rhs_ty,
-                            &full_line_col,
-                            &rhs_line_col,
-                        ),
-                        BinOp::BitAnd => self.check_integer_binop(
-                            "The bitwise AND",
-                            rhs,
-                            lhs_ty,
-                            rhs_ty,
-                            &full_line_col,
-                            &rhs_line_col,
-                        ),
-                        BinOp::BitOr => self.check_integer_binop(
-                            "The bitwise OR",
-                            rhs,
-                            lhs_ty,
-                            rhs_ty,
-                            &full_line_col,
-                            &rhs_line_col,
-                        ),
-                        BinOp::BitXor => self.check_integer_binop(
-                            "The bitwise XOR",
-                            rhs,
-                            lhs_ty,
-                            rhs_ty,
-                            &full_line_col,
-                            &rhs_line_col,
-                        ),
+                        BinOp::LShift => self.check_integer_binop("Left shift", lhs, rhs),
+                        BinOp::RShift => self.check_integer_binop("Right shift", lhs, rhs),
+                        BinOp::BitAnd => self.check_integer_binop("The bitwise AND", lhs, rhs),
+                        BinOp::BitOr => self.check_integer_binop("The bitwise OR", lhs, rhs),
+                        BinOp::BitXor => self.check_integer_binop("The bitwise XOR", lhs, rhs),
                     }
                 } else {
                     InferTy::Error
@@ -941,12 +1223,12 @@ impl<'a> TypeChecker<'a> {
                             if matches!(liveness, ValueLiveness::Frame)
                                 && (self.in_script_global || self.in_function)
                             {
-                                self.err.type_check_error(
+                                self.error(
                                     format!(
                                         "`{name}` is a `frame` variable and can only be used \
                                          inside a probe body."
                                     ),
-                                    &loc.clone().map(|l| l.line_col),
+                                    loc,
                                 );
                                 return InferTy::Error;
                             }
@@ -971,16 +1253,12 @@ impl<'a> TypeChecker<'a> {
                                 }
                                 _ => format!("`{name}` is not a variable in scope"),
                             };
-                            self.err
-                                .type_check_error(msg, &loc.clone().map(|l| l.line_col));
+                            self.error(msg, loc);
                             InferTy::Error
                         };
                     }
                 }
-                self.err.type_check_error(
-                    format!("`{}` not found in symbol table", name),
-                    &loc.clone().map(|l| l.line_col),
-                );
+                self.error(format!("`{}` not found in symbol table", name), loc);
 
                 InferTy::Error
             }
@@ -990,13 +1268,13 @@ impl<'a> TypeChecker<'a> {
                 done_on,
                 loc,
             } => {
-                // BitwiseNot: result type == operand type, so propagate `cast_to`
-                let inner_cast_to = if matches!(op, UnOp::BitwiseNot) {
-                    cast_to
+                // BitwiseNot: result type == operand type, so propagate the expectation
+                let inner_exp = if matches!(op, UnOp::BitwiseNot) {
+                    exp
                 } else {
                     None
                 };
-                let expr_ty_op = self.visit_expr_impl(inner_expr, inner_cast_to);
+                let expr_ty_op = self.check_expr(inner_expr, inner_exp);
                 if let InferTy::Known(expr_ty) = expr_ty_op {
                     *done_on = Some(expr_ty.clone());
                     match op {
@@ -1006,9 +1284,9 @@ impl<'a> TypeChecker<'a> {
                             // resolved per site by the monomorphizer.
                             if let DataType::TypeParam(name) = target {
                                 if !self.type_param_constraints.contains_key(name) {
-                                    self.err.type_check_error(
+                                    self.error(
                                         format!("Unknown type parameter `{name}` in cast. Hint: declare it in the probe's generic header, e.g. `<{name}: numeric>`."),
-                                        &loc.clone().map(|l| l.line_col),
+                                        loc,
                                     );
                                     return InferTy::Error;
                                 }
@@ -1016,7 +1294,7 @@ impl<'a> TypeChecker<'a> {
                                     self.record_type_param_requirement(
                                         name,
                                         &GenericConstraint::Numeric,
-                                        &loc.clone().map(|l| l.line_col),
+                                        loc,
                                     );
                                 }
                             }
@@ -1028,9 +1306,9 @@ impl<'a> TypeChecker<'a> {
                                 && known(target)
                                 && (!castable(&expr_ty) || !castable(target))
                             {
-                                self.err.type_check_error(
+                                self.error(
                                     format!("unsupported cast from `{expr_ty}` to `{target}`"),
-                                    &loc.clone().map(|l| l.line_col),
+                                    loc,
                                 );
                                 return InferTy::Error;
                             }
@@ -1043,21 +1321,21 @@ impl<'a> TypeChecker<'a> {
                             if expr_ty == DataType::Boolean {
                                 InferTy::Known(DataType::Boolean)
                             } else {
-                                self.err.type_check_error(
+                                self.error(
                                     "Not operator can only be applied to boolean".to_owned(),
-                                    &loc.clone().map(|l| l.line_col),
+                                    loc,
                                 );
                                 InferTy::Error
                             }
                         }
                         UnOp::BitwiseNot => {
                             if matches!(expr_ty, DataType::F32 | DataType::F64) {
-                                self.err.type_check_error(
+                                self.error(
                                     format!(
                                         "The bitwise NOT operation not allowed on type: {}",
                                         expr_ty
                                     ),
-                                    &loc.clone().map(|l| l.line_col),
+                                    loc,
                                 );
                                 return InferTy::Error;
                             }
@@ -1065,20 +1343,20 @@ impl<'a> TypeChecker<'a> {
                             if expr_ty.is_numeric() {
                                 return InferTy::Known(expr_ty);
                             }
-                            self.err.type_check_error(
+                            self.error(
                                 format!(
                                     "The bitwise NOT operation not allowed on type: {}",
                                     expr_ty
                                 ),
-                                &loc.clone().map(|l| l.line_col),
+                                loc,
                             );
                             InferTy::Error
                         }
                     }
                 } else {
-                    self.err.type_check_error(
+                    self.error(
                         "Can't get type of expr of this unary operation".to_owned(),
-                        &loc.clone().map(|l| l.line_col),
+                        loc,
                     );
                     InferTy::Error
                 }
@@ -1106,22 +1384,19 @@ impl<'a> TypeChecker<'a> {
                 let annotation_is_static = annotation.as_ref().is_some_and(|a| a.is_static());
 
                 if annotation.as_ref().is_some_and(|a| a.is_init()) && !self.in_stmt_expr {
-                    self.err.type_check_error(
+                    self.error(
                         "@init must be written as its own statement (e.g. @init foo.bar()), not inside assignments or function calls".to_owned(),
-                        &loc.clone().map(|l| l.line_col),
+                        loc,
                     );
                     return InferTy::Error;
                 }
 
                 let mut actual_param_tys = vec![];
                 for arg in args.iter_mut() {
-                    match self.visit_expr_impl(arg, None) {
+                    match self.synth(arg) {
                         InferTy::Known(ty) => actual_param_tys.push(Some(ty)),
                         _ => {
-                            self.err.type_check_error(
-                                "Can't get type of argument".to_owned(),
-                                &loc.clone().map(|l| l.line_col),
-                            );
+                            self.error("Can't get type of argument".to_owned(), loc);
                             return InferTy::Error;
                         }
                     }
@@ -1130,86 +1405,21 @@ impl<'a> TypeChecker<'a> {
                 let fn_name = match fn_target.as_ref() {
                     Expr::VarId { name, .. } => name,
                     _ => {
-                        self.err.type_check_error(
+                        self.error(
                             "Function target must be a valid identifier.".to_owned(),
-                            &loc.clone().map(|l| l.line_col),
+                            loc,
                         );
                         return InferTy::Error;
                     }
                 };
 
-                // Resolve the call into a fully-determined CallKind based on
-                // the obj-receiver from Pending. Downstream passes dispatch
-                // on this discriminant without needing any ambient state.
-                let resolved_kind = match obj_receiver {
-                    Some(obj_name) => {
-                        let obj_rec = self
-                            .table
-                            .lookup(&obj_name)
-                            .and_then(|id| self.table.get_record(id))
-                            .cloned();
-                        match obj_rec {
-                            Some(Record::Library { fns, .. }) => {
-                                let Some(rec_id) = fns.get(fn_name).copied() else {
-                                    self.err.type_check_error(
-                                        "Could not find function for the invocation".to_string(),
-                                        &loc.clone().map(|l| l.line_col),
-                                    );
-                                    return InferTy::Error;
-                                };
-                                CallKind::Lib {
-                                    rec_id,
-                                    lib_name: obj_name,
-                                    annotation,
-                                }
-                            }
-                            Some(Record::Var {
-                                ty, def: var_def, ..
-                            }) => {
-                                // Receiver of a type-util method (e.g. `s.len()`).
-                                // Check if called in an invalid var init context.
-                                self.reject_probe_local_read_in_persistent_init(&obj_name, loc);
-                                if intrinsics::lookup_method(&ty, fn_name).is_none() {
-                                    self.err.type_check_error(
-                                        "Could not find function for the invocation".to_string(),
-                                        &loc.clone().map(|l| l.line_col),
-                                    );
-                                    return InferTy::Error;
-                                }
-                                CallKind::TypeUtil {
-                                    receiver_var: obj_name,
-                                    receiver_ty: ty,
-                                    receiver_def: var_def,
-                                }
-                            }
-                            _ => {
-                                self.err.type_check_error(
-                                    format!("Could not find variable `{obj_name}` that this function was called on"),
-                                    &loc.clone().map(|l| l.line_col),
-                                );
-                                return InferTy::Error;
-                            }
-                        }
-                    }
-                    None => {
-                        if intrinsics::lookup_global(fn_name).is_some() {
-                            CallKind::Intrinsic {
-                                name: fn_name.clone(),
-                            }
-                        } else {
-                            let (rec_id_opt, _, context) = self.table.lookup_with_context(fn_name);
-                            let Some(rec_id) = rec_id_opt.filter(|id| {
-                                matches!(self.table.get_record(*id), Some(Record::Fn { .. }))
-                            }) else {
-                                self.err.type_check_error(
-                                    format!("No function named `{fn_name}` is in scope"),
-                                    &loc.clone().map(|l| l.line_col),
-                                );
-                                return InferTy::Error;
-                            };
-                            CallKind::Global { rec_id, context }
-                        }
-                    }
+                // Resolve the call into a fully-determined CallKind based on the
+                // obj-receiver from Pending. Downstream passes dispatch on this
+                // discriminant without needing any ambient state.
+                let Some(resolved_kind) =
+                    self.resolve_call_kind(obj_receiver, fn_name, annotation, loc)
+                else {
+                    return InferTy::Error;
                 };
 
                 let intrinsic: Option<&'static dyn intrinsics::Intrinsic> = match &resolved_kind {
@@ -1221,270 +1431,60 @@ impl<'a> TypeChecker<'a> {
                 };
                 *kind = resolved_kind;
 
-                let (params, ret_ty, def, runnable_in_report_decl_init, loc): (
-                    Vec<Option<DataType>>,
-                    InferTy,
-                    Definition,
-                    bool,
-                    Option<Location>,
-                ) = if let Some(intrinsic) = intrinsic {
-                    let sig = intrinsic.signature();
-                    let params = sig
-                        .params
-                        .iter()
-                        .map(|p| match &p.ty {
-                            ParamTy::Exact(t) => Some(t.clone()),
-                            ParamTy::Constrained(_) => None,
-                        })
-                        .collect();
-                    (
-                        params,
-                        InferTy::Known(sig.ret.resolve()),
-                        intrinsic.definition(),
-                        sig.runnable_in_report_decl_init,
-                        None,
-                    )
-                } else {
-                    let rec_id = match kind {
-                        CallKind::Global { rec_id, .. } | CallKind::Lib { rec_id, .. } => *rec_id,
-                        _ => unreachable!("record-backed call expected here"),
-                    };
-                    let Some(rec) = self.table.get_record(rec_id) else {
-                        return InferTy::Error;
-                    };
-                    match rec {
-                        Record::Fn {
-                            params,
-                            ret_ty,
-                            runnable_in_report_decl_init,
-                            def,
-                            loc,
-                            ..
-                        } => {
-                            // look up param
-                            let mut expected_param_tys = vec![];
-                            for param in params {
-                                if let Some(Record::Var { ty, .. }) = self.table.get_record(*param)
-                                {
-                                    // check if it matches actual param
-                                    expected_param_tys.push(Some(ty.clone()));
-                                }
-                            }
-                            (
-                                expected_param_tys,
-                                InferTy::Known(ret_ty.clone()),
-                                *def,
-                                *runnable_in_report_decl_init,
-                                loc.clone(),
-                            )
-                        }
-                        Record::LibFn {
-                            name,
-                            params,
-                            results,
-                            def,
-                            loc,
-                            ..
-                        } => {
-                            let ret_ty = if results.len() > 1 {
-                                let qualifier = kind.obj_prefix().unwrap_or("<unknown>");
-                                self.err.type_check_error(
-                                    format!(
-                                        "library functions with multiple return values are not supported: {qualifier}.{name}"
-                                    ),
-                                    &loc.clone().map(|l| l.line_col),
-                                );
-                                InferTy::Error
-                            } else if results.is_empty() {
-                                InferTy::Known(DataType::empty_tuple())
-                            } else {
-                                InferTy::Known(results.first().unwrap().clone())
-                            };
-                            let mut expected_param_tys = vec![];
-                            for param in params.iter() {
-                                expected_param_tys.push(Some(param.clone()));
-                            }
-                            (expected_param_tys, ret_ty, *def, true, loc.clone())
-                        }
-                        other => {
-                            panic!("Got unexpected record type: {:?}", other)
-                        }
-                    }
+                let Some(sig) = self.callee_signature(kind, intrinsic) else {
+                    return InferTy::Error;
                 };
 
-                if matches!(kind, CallKind::Global { .. } | CallKind::Intrinsic { .. })
-                    && annotation_is_static
-                    && def != CompilerStatic
-                {
-                    self.err.type_check_error(
-                        format!(
-                            "`@static` requires a statically-definable function; `{fn_name}` cannot be evaluated at compile time"
-                        ),
-                        &loc.clone().map(|l| l.line_col),
-                    );
-                }
-
-                if matches!(kind, CallKind::Global { .. })
-                    && self.in_script_global
-                    && !(def == CompilerDynamic || def == CompilerStatic)
-                {
-                    //check if in global state and if is_comp_defined is false --> not allowed if both are the case
-                    self.err.type_check_error(
-                        "Function calls to user def functions are not allowed in the global state of the script"
-                            .to_owned(),
-                        &loc.clone().map(|l| l.line_col),
-                    );
-                    //continue to check for other errors even after emitting this one
-                } else if !self.in_script_global
-                    && self.restrict_probe_local_state
-                    && !runnable_in_report_decl_init
-                {
-                    self.err.type_check_error(
-                        "Cannot use a non-static compiler function to initialize this variable with special scoping. Hint: split out the variable's initialization from the declaration.".to_string(),
-                        &loc.clone().map(|l| l.line_col),
-                    );
-                }
-
-                if def != Definition::User && params.len() != actual_param_tys.len() {
-                    let noun = if params.len() == 1 {
-                        "argument"
-                    } else {
-                        "arguments"
-                    };
-                    self.err.type_check_error(
-                        format!(
-                            "`{fn_name}` expects {} {noun}, found {}",
-                            params.len(),
-                            actual_param_tys.len()
-                        ),
-                        &call_loc,
-                    );
-                    return ret_ty.clone();
-                }
-
-                // check against the intrinsic's signature
-                if let Some(intrinsic) = intrinsic {
-                    return self.check_intrinsic_call(
-                        intrinsic,
-                        fn_name,
-                        &actual_param_tys,
-                        args,
-                        &call_loc,
-                    );
-                }
-
-                for (i, (expected, actual)) in
-                    params.iter().zip(actual_param_tys.iter()).enumerate()
-                {
-                    match (expected, actual) {
-                        (Some(expected), Some(actual)) => {
-                            // if actual is a tuple, it's not structurally equal
-                            if expected != actual {
-                                let arg = args.get_mut(i).unwrap();
-                                let arg_loc = arg.loc().clone().unwrap();
-                                if expected.can_implicitly_cast() && actual.can_implicitly_cast() {
-                                    // try to implicitly do a cast here
-                                    if let Err(msg) = arg.implicit_cast(expected) {
-                                        self.err.type_check_error(msg, &Some(arg_loc.line_col))
-                                    }
-                                } else {
-                                    self.err.type_check_error(
-                                        format!(
-                                            "Expected type {:?} param {}, got {:?}",
-                                            expected, i, actual
-                                        ),
-                                        &Some(arg_loc.line_col),
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                            self.err.type_check_error(
-                                "Can't get type of argument".to_owned(),
-                                &loc.clone().map(|l| l.line_col),
-                            );
-                        }
-                    }
-                }
-
-                ret_ty.clone()
+                self.check_call_context(kind, annotation_is_static, &sig, fn_name);
+                self.check_call_args(&sig, &actual_param_tys, args, intrinsic, fn_name, &call_loc)
             }
             Expr::MapGet { map, key, loc } => {
                 self.reject_probe_local_read_in_persistent_init(map, loc);
-                //ensure that map is a map, then get the other stuff from the map info
-                let map_ty = self.lookup_var_type(map, loc);
-                let key_ty = self.visit_expr_impl(key, None);
-                match (map_ty.clone(), key_ty.clone()) {
-                    (InferTy::Error, _) | (_, InferTy::Error) => {
-                        self.err.type_check_error(
-                            "Can't get type of map or key".to_owned(),
-                            &loc.clone().map(|l| l.line_col),
-                        );
-                        InferTy::Error
-                    }
-                    _ => {
-                        //we know that the types are all "Known"
-                        let key_ty = key_ty.known().unwrap();
-                        let map_ty = map_ty.known().unwrap();
-                        if let DataType::Map {
-                            key_ty: map_key_ty,
-                            val_ty,
-                        } = map_ty
-                        {
-                            //ensure that the key_ty matches and the val_ty matches
-                            if key_ty != *map_key_ty {
-                                let key_loc = key.loc().clone().unwrap();
-                                if key_ty.can_implicitly_cast() && map_key_ty.can_implicitly_cast()
-                                {
-                                    // try to implicitly do a cast here
-                                    if let Err(msg) = key.implicit_cast(map_key_ty.as_ref()) {
-                                        self.err.type_check_error(msg, &Some(key_loc.line_col))
-                                    } else {
-                                        return InferTy::Known(*val_ty);
-                                    }
-                                } else {
-                                    self.err.type_check_error(
-                                        format!("Type Mismatch, expected key type: {:?}, actual key type:{:?}", map_key_ty, key_ty),
-                                        &Some(key_loc.line_col),
-                                    );
-                                }
-                                return InferTy::Error;
-                            }
-                            InferTy::Known(*val_ty)
-                        } else {
-                            self.err.type_check_error(
-                                "Expected Map type".to_string(),
-                                &loc.clone().map(|l| l.line_col),
-                            );
-                            InferTy::Error
-                        }
+                let Some((map_key_ty, val_ty)) = self.resolve_map(map, loc) else {
+                    return InferTy::Error;
+                };
+                let Some(key_ty) = self.synth(key).known() else {
+                    return InferTy::Error;
+                };
+                // ensure that the key type matches (coercing if possible)
+                if key_ty != *map_key_ty {
+                    let key_loc = key.line_col();
+                    if !self.coerce(
+                        key,
+                        map_key_ty.as_ref(),
+                        &key_ty,
+                        &key_loc,
+                        Coerce::Labeled("key"),
+                    ) {
+                        return InferTy::Error;
                     }
                 }
+                InferTy::Known(*val_ty)
             }
             Expr::TupleGet { tuple, index, loc } => {
-                let tuple_ty = self.visit_expr_impl(tuple, None);
+                let tuple_ty = self.synth(tuple);
                 match tuple_ty {
                     InferTy::Known(DataType::Tuple { ty_info }) => {
                         let idx = *index as usize;
                         if idx < ty_info.len() {
                             InferTy::Known(ty_info[idx].clone())
                         } else {
-                            self.err.type_check_error(
+                            self.error(
                                 format!(
                                     "Tuple index {} out of bounds (tuple has {} elements)",
                                     index,
                                     ty_info.len()
                                 ),
-                                &loc.clone().map(|l| l.line_col),
+                                loc,
                             );
                             InferTy::Error
                         }
                     }
                     InferTy::Error => InferTy::Error,
                     InferTy::Known(other_ty) => {
-                        self.err.type_check_error(
+                        self.error(
                             format!("Expected tuple type for element access, got {:?}", other_ty),
-                            &loc.clone().map(|l| l.line_col),
+                            loc,
                         );
                         InferTy::Error
                     }
@@ -1497,26 +1497,10 @@ impl<'a> TypeChecker<'a> {
                 ty,
                 ..
             } => {
-                // Condition is always boolean — no cast target to propagate.
-                let cond_ty = self.visit_expr_impl(cond, None);
-                //have to clone before the "if let" block
-                let cond_ty_clone = cond_ty.clone();
-                if let InferTy::Known(ty) = cond_ty {
-                    if ty != DataType::Boolean {
-                        self.err.type_check_error(
-                            format!(
-                                "Condition must be of type boolean, found {:?}",
-                                cond_ty_clone.known().unwrap()
-                            )
-                            .to_owned(),
-                            &Some(cond.loc().clone().unwrap().line_col),
-                        );
-                    }
-                }
-
-                // Branches inherit the cast target from the enclosing assignment (if any).
-                let conseq_ty = self.visit_expr_impl(conseq, cast_to);
-                let alt_ty = self.visit_expr_impl(alt, cast_to);
+                self.require_bool(cond, "Condition");
+                // Branches inherit the expectation from the enclosing assignment (if any).
+                let conseq_ty = self.check_expr(conseq, exp);
+                let alt_ty = self.check_expr(alt, exp);
 
                 match (alt_ty, conseq_ty.clone()) {
                     (InferTy::Known(alt_t), InferTy::Known(conseq_t)) => {
@@ -1524,16 +1508,9 @@ impl<'a> TypeChecker<'a> {
                             *ty = Some(alt_t.clone());
                             conseq_ty
                         } else {
-                            self.err.type_check_error(
+                            self.error(
                                 "Consequent and alternative must have the same type".to_owned(),
-                                &Some(
-                                    Location::from(
-                                        &conseq.loc().clone().unwrap().line_col,
-                                        &alt.loc().clone().unwrap().line_col,
-                                        None,
-                                    )
-                                    .line_col,
-                                ),
+                                &span(conseq.as_ref(), alt.as_ref()),
                             );
                             InferTy::Error
                         }
@@ -1590,9 +1567,9 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
     fn visit_script(&mut self, script: &mut Script) -> Option<InferTy> {
         self.table.enter_named_scope(&script.id.to_string());
         if !script.has_probes() {
-            self.err.type_check_error(
+            self.error(
                 "a script must contain at least one probe".to_string(),
-                &None,
+                &None::<Location>,
             );
         }
         self.in_script_global = true;
@@ -1672,15 +1649,7 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
 
         // type check predicate
         if let Some(predicate) = &mut probe.predicate {
-            let predicate_loc = predicate.loc().clone().unwrap();
-            if let InferTy::Known(ty) = self.visit_expr_impl(predicate, None) {
-                if ty != DataType::Boolean {
-                    self.err.type_check_error(
-                        "Predicate must be of type boolean".to_owned(),
-                        &Some(predicate_loc.line_col),
-                    );
-                }
-            }
+            self.require_bool(predicate, "Predicate");
         }
 
         // type check action
@@ -1706,12 +1675,11 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
     fn visit_fn(&mut self, function: &mut Fn) -> Option<InferTy> {
         // TODO: not typechecking user defined functions yet
         // type check body
-
         self.table.enter_named_scope(&function.name.name);
         if let Some(InferTy::Known(check_ret_type)) = self.visit_block(&mut function.body) {
             //figure out how to deal with void functions (return type is ())
             if check_ret_type != function.results {
-                self.err.type_check_error(
+                self.error(
                     format!(
                         "The function signature for '{}' returns '{:?}', but the body returns '{:?}'",
                         function.name.name, function.results, check_ret_type
@@ -1742,20 +1710,14 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                 ret_type = temp;
             } else if ret_type.is_some() {
                 start_of_range = i;
-                //get the span for the first statement to the last one
-                let loc = Location::from(
-                    &block.stmts[start_of_range].loc().clone().unwrap().line_col,
-                    &block.stmts[num_statements - 1]
-                        .loc()
-                        .clone()
-                        .unwrap()
-                        .line_col,
-                    None,
+                // span the first unreachable statement through the last one
+                let loc = span(
+                    block.stmts[start_of_range].loc(),
+                    block.stmts[num_statements - 1].loc(),
                 );
-                self.err.add_typecheck_warn(
-                    "Unreachable code detected, these statement(s) will not be executed"
-                        .to_string(),
-                    Some(loc.line_col),
+                self.warn(
+                    "Unreachable code detected, these statement(s) will not be executed",
+                    &loc,
                 );
                 block.results = ret_type.clone();
                 return ret_type.map(InferTy::Known);
@@ -1770,14 +1732,14 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
         if self.in_function {
             if let Statement::VarDecl { modifiers, .. } = stmt {
                 if modifiers.is_unshared {
-                    self.err.type_check_error(
+                    self.error(
                         "Special declarations are not allowed in the functions".to_owned(),
                         &stmt.loc().clone().map(|l| l.line_col),
                     );
                     return None;
                 }
                 if modifiers.is_frame {
-                    self.err.type_check_error(
+                    self.error(
                         "`frame` variables are not allowed in functions: a function body has no \
                          instrumented-function frame to attach to."
                             .to_owned(),
@@ -1803,7 +1765,7 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                     ..
                 } => {}
                 _ => {
-                    self.err.type_check_error(
+                    self.error(
                         format!("Only variable declarations, user lib imports, function calls, library function calls, and assignment are allowed in the global scope, found: {:?}", stmt),
                         &stmt.loc().clone().map(|l| l.line_col),
                     );
@@ -1814,20 +1776,10 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
         match stmt {
             Statement::Assign { var_id, expr, .. } => {
                 // change type in symbol table?
-                let (full_loc, rhs_loc) = match (var_id.loc(), expr.loc()) {
-                    (Some(var_id_loc), Some(expr_loc)) => (
-                        Some(
-                            Location::from(&var_id_loc.line_col, &expr_loc.line_col, None).line_col,
-                        ),
-                        Some(expr_loc.line_col.clone()),
-                    ),
-                    (None, Some(expr_loc)) => (None, Some(expr_loc.line_col.clone())),
-                    _ => (None, None),
-                };
-                let orig_setting = self.restrict_probe_local_state;
-                self.restrict_probe_local_state = false;
-                let lhs_ty_op = self.visit_expr_impl(var_id, None);
-                self.restrict_probe_local_state = orig_setting;
+                let full_loc = span(var_id.loc(), expr.loc());
+                // The lhs is not a restricted var-init context (statements never run under a
+                // restricted initializer), so check it with the base context.
+                let lhs_ty_op = self.synth(var_id);
 
                 // When the rhs is `expr as T` and T matches the lhs type, the cast already
                 // handles the coercion — pass None so inner expressions check self-compatibility.
@@ -1850,22 +1802,10 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                     }
                     InferTy::Error => None,
                 };
-                let rhs_ty_op = self.visit_expr_impl(expr, effective_cast_to.as_ref());
+                let rhs_ty_op = self.check_expr(expr, effective_cast_to.as_ref());
 
                 if let (InferTy::Known(lhs_ty), InferTy::Known(rhs_ty)) = (lhs_ty_op, rhs_ty_op) {
-                    if lhs_ty == rhs_ty {
-                        // compatible
-                    } else if rhs_ty.can_implicitly_cast() && lhs_ty.can_implicitly_cast() {
-                        if let Err(msg) = expr.implicit_cast(&lhs_ty) {
-                            self.err.type_check_error(msg, &rhs_loc);
-                        }
-                    } else {
-                        // using a struct in parser to merge two locations
-                        self.err.type_check_error(
-                            format!("Type Mismatch, lhs:{:?}, rhs:{:?}", lhs_ty, rhs_ty),
-                            &full_loc,
-                        );
-                    }
+                    self.coerce(expr, &lhs_ty, &rhs_ty, &full_loc, Coerce::Assign);
                 }
                 None
             }
@@ -1883,19 +1823,16 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                 //check that if type is map, key_ty is not a map
                 if let DataType::Map { key_ty, .. } = ty {
                     if let DataType::Map { .. } = key_ty.as_ref() {
-                        self.err.type_check_error(
-                            "Map keys cannot be maps".to_owned(),
-                            &loc.clone().map(|l| l.line_col),
-                        );
+                        self.error("Map keys cannot be maps".to_owned(), loc);
                         return None;
                     }
                 }
                 // TODO: handle string map values
                 if let DataType::Map { val_ty, .. } = ty {
                     if let DataType::Str = val_ty.as_ref() {
-                        self.err.type_check_error(
+                        self.error(
                             "Maps with `str` values are not yet supported".to_owned(),
-                            &loc.clone().map(|l| l.line_col),
+                            loc,
                         );
                         return None;
                     }
@@ -1903,29 +1840,26 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                 //check to make sure that that if tuple, doesn't contain a map
                 if let DataType::Tuple { ty_info } = ty {
                     if ty_info.is_empty() {
-                        self.err.type_check_error(
+                        self.error(
                             "variables cannot have the empty-tuple type `()`".to_string(),
-                            &loc.clone().map(|l| l.line_col),
+                            loc,
                         );
                         return None;
                     }
                     for elem_ty in ty_info {
                         if let DataType::Map { .. } = elem_ty {
-                            self.err.type_check_error(
-                                "Tuples cannot contain maps".to_owned(),
-                                &loc.clone().map(|l| l.line_col),
-                            );
+                            self.error("Tuples cannot contain maps".to_owned(), loc);
                             return None;
                         }
                     }
                 }
 
                 if modifiers.is_mem_backed() && !self.ty_storable_in_linear_memory(ty) {
-                    self.err.type_check_error(
+                    self.error(
                         format!(
                             "the type of variable that `{name}` uses (report/unshared/etc.) must be representable in memory, but its data type (`{ty}`) has no such representation."
                         ),
-                        &loc.clone().map(|l| l.line_col),
+                        loc,
                     );
                     return None;
                 }
@@ -1935,29 +1869,22 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                 }
                 if let Some(init_expr) = init {
                     self.restrict_probe_local_state = true;
-                    self.visit_expr_impl(init_expr, Some(ty));
+                    self.check(init_expr, ty);
                     self.restrict_probe_local_state = false;
                 }
                 None
             }
             Statement::Expr { expr, .. } => {
                 self.in_stmt_expr = true;
-                self.visit_expr(expr);
+                self.synth(expr);
                 self.in_stmt_expr = false;
                 None
             }
-            Statement::Return { expr, loc: _loc } => Some(self.visit_expr_impl(expr, None)),
+            Statement::Return { expr, loc: _loc } => Some(self.synth(expr)),
             Statement::If {
                 cond, conseq, alt, ..
             } => {
-                if let InferTy::Known(cond_ty) = self.visit_expr_impl(cond, None) {
-                    if cond_ty != DataType::Boolean {
-                        self.err.type_check_error(
-                            format!("Condition must be of type boolean, found {:?}", cond_ty),
-                            &Some(cond.loc().clone().unwrap().line_col),
-                        );
-                    }
-                }
+                self.require_bool(cond, "Condition");
                 let ret_conseq = self.visit_block(conseq).and_then(InferTy::known);
                 let ret_alt = self.visit_block(alt).and_then(InferTy::known);
                 if ret_conseq == ret_alt {
@@ -1969,16 +1896,9 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                         (c, _) if *c == empty_tuple => empty_tuple.map(InferTy::Known),
                         (_, a) if *a == empty_tuple => empty_tuple.map(InferTy::Known),
                         (_, _) => {
-                            self.err.type_check_error(
+                            self.error(
                                 "Return type of if and else blocks do not match".to_owned(),
-                                &Some(
-                                    Location::from(
-                                        &conseq.loc().clone().unwrap().line_col,
-                                        &alt.loc().clone().unwrap().line_col,
-                                        None,
-                                    )
-                                    .line_col,
-                                ),
+                                &span(conseq.loc(), alt.loc()),
                             );
                             None
                         }
@@ -1986,61 +1906,17 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                 }
             }
             Statement::SetMap { map, key, val, loc } => {
-                //ensure that map is a map, then get the other stuff from the map info
-                let map_ty = self.lookup_var_type(map, loc);
-                let key_ty = self.visit_expr_impl(key, None);
-                let val_ty = self.visit_expr_impl(val, None);
-                match (map_ty.clone(), key_ty.clone(), val_ty.clone()) {
-                    (InferTy::Error, _, _) | (_, InferTy::Error, _) | (_, _, InferTy::Error) => {
-                        self.err.type_check_error(
-                            "Can't get type of map, key or value".to_owned(),
-                            &loc.clone().map(|l| l.line_col),
-                        );
-                        return None;
-                    }
-                    _ => {
-                        //we know that the types are all "Known"
-                        let key_ty = key_ty.known().unwrap();
-                        let val_ty = val_ty.known().unwrap();
-                        let map_ty = map_ty.known().unwrap();
-                        if let DataType::Map {
-                            key_ty: map_key_ty,
-                            val_ty: map_val_ty,
-                        } = map_ty
-                        {
-                            //ensure that the key_ty matches and the val_ty matches
-                            if key_ty != *map_key_ty {
-                                let key_loc = Some(key.loc().clone().unwrap().line_col);
-                                attempt_implicit_cast(
-                                    key,
-                                    &map_key_ty,
-                                    &key_ty,
-                                    &key_loc,
-                                    "key",
-                                    self.err,
-                                );
-                                return None;
-                            }
-                            if val_ty != *map_val_ty {
-                                let val_loc = Some(val.loc().clone().unwrap().line_col);
-                                attempt_implicit_cast(
-                                    val,
-                                    &map_val_ty,
-                                    &val_ty,
-                                    &val_loc,
-                                    "val",
-                                    self.err,
-                                );
-                                return None;
-                            }
-                        } else {
-                            self.err.type_check_error(
-                                "Expected Map type".to_string(),
-                                &loc.clone().map(|l| l.line_col),
-                            );
-                            return None;
-                        }
-                    }
+                let key_ty = self.synth(key);
+                let val_ty = self.synth(val);
+                let (map_key_ty, map_val_ty) = self.resolve_map(map, loc)?;
+                let (key_ty, val_ty) = (key_ty.known()?, val_ty.known()?);
+                // ensure that the key and value types match (coercing if possible)
+                if key_ty != *map_key_ty {
+                    let key_loc = key.line_col();
+                    self.coerce(key, &map_key_ty, &key_ty, &key_loc, Coerce::Labeled("key"));
+                } else if val_ty != *map_val_ty {
+                    let val_loc = val.line_col();
+                    self.coerce(val, &map_val_ty, &val_ty, &val_loc, Coerce::Labeled("val"));
                 }
                 None
             }
@@ -2072,38 +1948,53 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Option<InferTy> {
-        Some(self.visit_expr_impl(expr, None))
+        Some(self.synth(expr))
     }
 
     fn visit_value(&mut self, val: &mut Value) -> Option<InferTy> {
-        Some(self.check_value(val, None))
+        Some(self.check_value(val, None, &None))
     }
 }
 
-fn attempt_implicit_cast(
-    to_cast: &mut Expr,
-    exp_ty: &DataType,
-    actual_ty: &DataType,
-    loc: &Option<LineColLocation>,
-    name_in_err: &str,
-    err: &mut ErrorGen,
-) -> bool {
-    if exp_ty.can_implicitly_cast() && actual_ty.can_implicitly_cast() {
-        // try to implicitly do a cast here
-        return if let Err(msg) = to_cast.implicit_cast(exp_ty) {
-            err.type_check_error(msg, loc);
-            false
-        } else {
-            true
-        };
-    } else {
-        err.type_check_error(
-            format!(
-                "Type Mismatch, expected {name_in_err} type: {:?}, actual {name_in_err} type: {:?}",
-                exp_ty, actual_ty
-            ),
-            loc,
-        );
+trait Spanned {
+    fn line_col(&self) -> Option<LineColLocation>;
+}
+impl Spanned for LineColLocation {
+    fn line_col(&self) -> Option<LineColLocation> {
+        Some(self.clone())
     }
-    false
+}
+impl Spanned for Option<LineColLocation> {
+    fn line_col(&self) -> Option<LineColLocation> {
+        self.clone()
+    }
+}
+impl Spanned for Location {
+    fn line_col(&self) -> Option<LineColLocation> {
+        Some(self.line_col.clone())
+    }
+}
+impl Spanned for Option<Location> {
+    fn line_col(&self) -> Option<LineColLocation> {
+        self.as_ref().map(|l| l.line_col.clone())
+    }
+}
+impl Spanned for Expr {
+    fn line_col(&self) -> Option<LineColLocation> {
+        self.loc().line_col()
+    }
+}
+impl Spanned for Statement {
+    fn line_col(&self) -> Option<LineColLocation> {
+        self.loc().line_col()
+    }
+}
+
+/// The span covering both `a` and `b` (or whichever side has a location).
+fn span<A: Spanned + ?Sized, B: Spanned + ?Sized>(a: &A, b: &B) -> Option<LineColLocation> {
+    match (a.line_col(), b.line_col()) {
+        (Some(x), Some(y)) => Some(Location::from(&x, &y, None).line_col),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
