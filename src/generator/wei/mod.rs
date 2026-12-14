@@ -900,7 +900,10 @@ mod tests {
     #[test]
     fn read_only_frame_var_is_requested_not_set() {
         // read-only: appears as an `fv:` request, no `-> (...)` clause
-        assert_eq!(rule("", &[fa("fv_1_x", true, false)]), "wasm:opcode:br_if  (fv:$fv_1_x)");
+        assert_eq!(
+            rule("", &[fa("fv_1_x", true, false)]),
+            "wasm:opcode:br_if  (fv:$fv_1_x)"
+        );
     }
 
     #[test]
