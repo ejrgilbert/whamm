@@ -1,0 +1,5 @@
+
+================================= REPORT CSV FLUSH ====================================
+id, id_type, name, whamm_type, wasm_type, script_id, fname, fid, pc, probe_id, value(s)
+6, global_id, calls_seen, i32, i32, script0, , , , , 28
+7, global_id, exits_seen, i32, i32, script0, , , , , 8

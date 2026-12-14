@@ -199,6 +199,10 @@ fn emit_stmt_inner<'ir, T: Opcode<'ir> + MacroOpcode<'ir> + AddLocal>(
 
             res
         }
+        // TODO: this does NOT emit early-exit control flow. It only evaluates `expr`
+        //   and falls through. This works for `returns` at probe body end...but not generally.
+        //   A real fix must branch/return here (and, for the wei target, push written
+        //   `frame`-var results on each return path).
         Statement::Return { expr, .. } => emit_expr(expr, None, strategy, injector, ctx),
         Statement::If {
             cond, conseq, alt, ..

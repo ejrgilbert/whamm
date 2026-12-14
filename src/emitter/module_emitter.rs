@@ -7,7 +7,7 @@ use crate::emitter::utils::{
     emit_expr, emit_global_getter, emit_probes, emit_stmt, whamm_type_to_wasm_global, EmitCtx,
 };
 use crate::emitter::{Emitter, InjectStrategy};
-use crate::generator::ast::{Probe, Script, WhammParams};
+use crate::generator::ast::{FrameAccess, Probe, Script, WhammParams};
 use crate::lang_features::libraries::core::io::io_adapter::IOAdapter;
 use crate::lang_features::libraries::core::maps::map_adapter::MapLibAdapter;
 use crate::lang_features::libraries::core::utils::utils_adapter::UtilsAdapter;
@@ -130,6 +130,8 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
         alloc_base: Option<LocalID>,
         lib_calls: &[(Option<u32>, String, WirmType)],
         whamm_params: &WhammParams,
+        // `frame` vars this callback accesses
+        frame_vars: &[FrameAccess],
         dynamic_pred: Option<&Expr>,
         results: &[WirmType],
         body: &Block,
@@ -182,11 +184,44 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
         // handle the parameters
         Self::handle_params(whamm_params, &mut params, &mut param_str, self.table);
 
+        // handle `frame` var params/results
+        let mut all_results = results.to_vec();
+        let mut frame_result_gets: Vec<LocalID> = vec![];
+        for fa in frame_vars.iter() {
+            let wasm_tys = fa.ty.to_wasm_type();
+            let mut addrs = Vec::with_capacity(wasm_tys.len());
+            for ty in wasm_tys.iter() {
+                let local_id = params.len() as u32;
+                params.push(*ty);
+                addrs.push(VarAddr::Local { addr: local_id });
+                if fa.write {
+                    all_results.push(*ty);
+                    frame_result_gets.push(LocalID(local_id));
+                }
+            }
+            // Shadow the frame var's declaration
+            self.table.put(
+                fa.src_name.clone(),
+                Record::Var {
+                    ty: fa.ty.clone(),
+                    value: None,
+                    def: Definition::CompilerStatic,
+                    addr: Some(addrs),
+                    fold_class: FoldClass::default(),
+                    // non-`Frame` so `ensure_frame_local` leaves it alone for `wei`
+                    liveness: ValueLiveness::ProbeLocal,
+                    requires: Vec::new(),
+                    loc: None,
+                },
+            );
+        }
+
         let fid = self.emit_special_fn_inner(
             None,
             &params,
             dynamic_pred,
-            results,
+            &all_results,
+            &frame_result_gets,
             body,
             export,
             loc,
@@ -247,6 +282,7 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
         params: &[WirmType],
         dynamic_pred: Option<&Expr>,
         results: &[WirmType],
+        frame_result_gets: &[LocalID],
         block: &Block,
         export: bool,
         loc: &Option<Location>,
@@ -270,6 +306,15 @@ impl<'a, 'ir> ModuleEmitter<'a, 'ir> {
             self.emit_body(&wrapped_block, err);
         } else {
             self.emit_body(block, err);
+        }
+
+        // Return the final value of each written `frame` var.
+        // TODO: if a probe body gains real early-`return` control flow, we must also push
+        //   these frame-vars before the return
+        if let Some(func) = &mut self.emitting_func {
+            for local in frame_result_gets {
+                func.local_get(*local);
+            }
         }
 
         // emit the function
