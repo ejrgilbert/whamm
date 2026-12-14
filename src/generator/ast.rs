@@ -56,6 +56,19 @@ pub struct Probe {
     pub type_params: Vec<(String, GenericConstraint)>,
     /// Whether this probe matched the `opcode` package via a glob event pattern
     pub opcode_wildcard: bool,
+    /// `frame` variables this probe reads and/or writes
+    pub frame_accesses: Vec<FrameAccess>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FrameAccess {
+    /// Source-level variable name
+    pub src_name: String,
+    /// Module-unique name
+    pub export_name: String,
+    pub ty: DataType,
+    pub read: bool,
+    pub write: bool,
 }
 impl Probe {
     pub(crate) fn new(

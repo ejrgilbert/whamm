@@ -1750,6 +1750,25 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
             }
         }
 
+        // `frame` slots are zero-initialized by the engine on frame entry; there is no
+        // per-frame init hook, so an explicit initializer cannot be honored.
+        if let Statement::VarDecl {
+            modifiers,
+            init: Some(_),
+            ..
+        } = stmt
+        {
+            if modifiers.is_frame {
+                self.error(
+                    "a `frame` variable cannot have an initializer; it must start at zero each time \
+                     its function is entered."
+                        .to_owned(),
+                    &stmt.loc().clone().map(|l| l.line_col),
+                );
+                return None;
+            }
+        }
+
         if self.in_script_global {
             match stmt {
                 //allow declarations and assignment

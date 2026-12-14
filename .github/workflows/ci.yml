@@ -116,7 +116,7 @@ jobs:
           which progress.x86-64-linux
 
           echo "[INFO] Building 'virgil'..."
-          git clone https://github.com/titzer/virgil.git
+          git clone -b map-len --single-branch --depth 1 https://github.com/ejrgilbert/virgil.git
           pushd virgil && make && popd
       - name: Setup Wizard-Engine
         if: steps.tools_cache.outputs.cache-hit != 'true'
@@ -126,7 +126,7 @@ jobs:
           which v3c
 
           echo "[INFO] Building 'wizeng'..."
-          git clone -b bugfix/no-match-block-opcodes --single-branch --depth 1 https://github.com/ejrgilbert/wizard-engine.git
+          git clone -b feature/whamm-frame-vars --single-branch --depth 1 https://github.com/ejrgilbert/wizard-engine.git
           pushd wizard-engine
           make -j
           popd

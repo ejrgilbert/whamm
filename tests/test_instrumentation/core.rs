@@ -65,8 +65,7 @@ fn instrument_frame_vars() -> Result<()> {
     setup_logger();
     let processed_scripts = setup_tests("core_suite/frame_vars");
     assert!(!processed_scripts.is_empty());
-    // `frame` vars not implemented in wei yet
-    run_core_suite("frame_vars", processed_scripts, true, false)
+    run_core_suite("frame_vars", processed_scripts, true, true)
 }
 
 #[test]

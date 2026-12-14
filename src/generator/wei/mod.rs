@@ -2,7 +2,7 @@ use crate::api::instrument::Config;
 use crate::common::error::ErrorGen;
 use crate::emitter::module_emitter::ModuleEmitter;
 use crate::emitter::tag_handler::get_tag_for;
-use crate::generator::ast::{Probe, Script, WhammParam, WhammParams};
+use crate::generator::ast::{FrameAccess, Probe, Script, WhammParam, WhammParams};
 use crate::generator::{create_curr_loc, emit_needed_funcs, GeneratingVisitor};
 use crate::lang_features::alloc_vars::wei::UnsharedVarHandler;
 use crate::lang_features::libraries::core::io::io_adapter::IOAdapter;
@@ -154,6 +154,7 @@ impl WeiGenerator<'_, '_, '_> {
                     None,
                     &[],
                     &probe.metadata.pred_args,
+                    &[],
                     None,
                     &[WirmType::I32],
                     &block,
@@ -237,6 +238,7 @@ impl WeiGenerator<'_, '_, '_> {
                     None,
                     &[],
                     params,
+                    &[],
                     None,
                     std::slice::from_ref(&wirm_ty),
                     &block,
@@ -246,7 +248,8 @@ impl WeiGenerator<'_, '_, '_> {
                 );
                 all_lib_calls.push((fid, s, wirm_ty));
             });
-
+        // Clone before the mutable body borrow below.
+        let frame_accesses = probe.frame_accesses.clone();
         // create the probe body function
         let (mut body_fid, mut body_param_str) = if let Some(body) = &mut probe.body {
             let alloc_local = if alloc_fid.is_some() {
@@ -294,6 +297,11 @@ impl WeiGenerator<'_, '_, '_> {
                 } else {
                     &params
                 },
+                if self.config.no_bundle {
+                    &[]
+                } else {
+                    &frame_accesses
+                },
                 pred.as_deref(),
                 &[],
                 body_block,
@@ -314,6 +322,7 @@ impl WeiGenerator<'_, '_, '_> {
                 alloc_local,
                 &[],
                 &tb_params,
+                &[],
                 None,
                 &[],
                 &Block::default(),
@@ -325,12 +334,13 @@ impl WeiGenerator<'_, '_, '_> {
             body_param_str = param_str;
         }
 
-        let match_rule = self.create_wei_match_rule(
+        let match_rule = create_wei_match_rule(
             &probe.rule.to_string(true),
             (pred_fid, &pred_param_str),
             (alloc_fid, &alloc_param_str),
             &all_lib_calls,
             &body_param_str,
+            &frame_accesses,
         );
         if let Some(fid) = body_fid {
             if self
@@ -361,38 +371,56 @@ impl WeiGenerator<'_, '_, '_> {
             );
         }
     }
+}
 
-    fn create_wei_match_rule(
-        &self,
-        probe_name: &str,
-        pred_fid: (Option<u32>, &str),
-        alloc: (Option<u32>, &str),
-        all_lib_calls: &[(Option<u32>, String, WirmType)],
-        body_params: &str,
-    ) -> String {
-        let pred_part = if let (Some(pred_fid), pred_params) = pred_fid {
-            format!("/ {} /", call(pred_fid, pred_params))
-        } else {
-            "".to_string()
-        };
-        let alloc_part = if let (Some(alloc_fid), alloc_params) = alloc {
-            call(alloc_fid, alloc_params) + ", "
-        } else {
-            "".to_string()
-        };
-        let mut lib_calls_part = String::new();
-        all_lib_calls
-            .iter()
-            .for_each(|(fid, params, _)| lib_calls_part += &(call(fid.unwrap(), params) + ", "));
+fn create_wei_match_rule(
+    probe_name: &str,
+    pred_fid: (Option<u32>, &str),
+    alloc: (Option<u32>, &str),
+    all_lib_calls: &[(Option<u32>, String, WirmType)],
+    body_params: &str,
+    frame_accesses: &[FrameAccess],
+) -> String {
+    let pred_part = if let (Some(pred_fid), pred_params) = pred_fid {
+        format!("/ {} /", call(pred_fid, pred_params))
+    } else {
+        "".to_string()
+    };
+    let alloc_part = if let (Some(alloc_fid), alloc_params) = alloc {
+        call(alloc_fid, alloc_params) + ", "
+    } else {
+        "".to_string()
+    };
+    let mut lib_calls_part = String::new();
+    all_lib_calls
+        .iter()
+        .for_each(|(fid, params, _)| lib_calls_part += &(call(fid.unwrap(), params) + ", "));
 
-        let body_part = alloc_part + &lib_calls_part + body_params;
-
-        fn call(fid: u32, params: &str) -> String {
-            format!("${fid}({params})")
+    let mut body_part = alloc_part + &lib_calls_part + body_params;
+    for fa in frame_accesses.iter() {
+        if !body_part.is_empty() && !body_part.ends_with(", ") {
+            body_part.push_str(", ");
         }
-
-        format!("{probe_name} {pred_part} ({body_part})")
+        body_part.push_str(&format!("fv:${}", fa.export_name));
     }
+    let results_part = {
+        let sets: Vec<String> = frame_accesses
+            .iter()
+            .filter(|f| f.write)
+            .map(|f| format!("fv:${}", f.export_name))
+            .collect();
+        if sets.is_empty() {
+            "".to_string()
+        } else {
+            format!(" -> ({})", sets.join(", "))
+        }
+    };
+
+    fn call(fid: u32, params: &str) -> String {
+        format!("${fid}({params})")
+    }
+
+    format!("{probe_name} {pred_part} ({body_part}){results_part}")
 }
 
 impl GeneratingVisitor for WeiGenerator<'_, '_, '_> {
@@ -616,14 +644,23 @@ fn probe_merge_key(probe: &Probe) -> String {
     bounds.sort_unstable();
     let bounds_str = bounds.join(",");
 
+    let mut frame: Vec<String> = probe
+        .frame_accesses
+        .iter()
+        .map(|f| format!("{}:{:?}:{}{}", f.export_name, f.ty, f.read, f.write))
+        .collect();
+    frame.sort_unstable();
+    let frame_str = frame.join(",");
+
     format!(
-        "{}|body:{}|pred:false:|init:{}|alloc:{}|statics:{}|bounds:{}",
+        "{}|body:{}|pred:false:|init:{}|alloc:{}|statics:{}|bounds:{}|frame:{}",
         probe.rule.to_string(true),
         fmt_params(&probe.metadata.body_args.params),
         fmt_params(&probe.metadata.init_args.params),
         !probe.unshared_to_alloc.is_empty(),
         probe.static_lib_calls.len(),
         bounds_str,
+        frame_str,
     )
 }
 
@@ -647,6 +684,7 @@ fn merge_probe_group(mut probes: Vec<Probe>) -> Probe {
         scope_id: first.scope_id,
         script_id: first.script_id,
         loc: first.loc.clone(),
+        frame_accesses: first.frame_accesses.clone(),
         ..Default::default()
     };
 
@@ -826,5 +864,74 @@ fn rename_vars_in_expr(expr: &mut Expr, renames: &HashMap<String, String>) {
         }
         Expr::TupleGet { tuple, .. } => rename_vars_in_expr(tuple, renames),
         Expr::Primitive { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fa(export_name: &str, read: bool, write: bool) -> FrameAccess {
+        FrameAccess {
+            src_name: export_name.to_string(),
+            export_name: export_name.to_string(),
+            ty: DataType::I32,
+            read,
+            write,
+        }
+    }
+
+    fn rule(body_params: &str, frame: &[FrameAccess]) -> String {
+        create_wei_match_rule(
+            "wasm:opcode:br_if",
+            (None, ""),
+            (None, ""),
+            &[],
+            body_params,
+            frame,
+        )
+    }
+
+    #[test]
+    fn no_frame_vars_is_unchanged() {
+        assert_eq!(rule("arg0", &[]), "wasm:opcode:br_if  (arg0)");
+    }
+
+    #[test]
+    fn read_only_frame_var_is_requested_not_set() {
+        // read-only: appears as an `fv:` request, no `-> (...)` clause
+        assert_eq!(rule("", &[fa("fv_1_x", true, false)]), "wasm:opcode:br_if  (fv:$fv_1_x)");
+    }
+
+    #[test]
+    fn written_frame_var_is_requested_and_set() {
+        // written: requested in the body params AND returned in the results clause
+        assert_eq!(
+            rule("", &[fa("fv_1_x", true, true)]),
+            "wasm:opcode:br_if  (fv:$fv_1_x) -> (fv:$fv_1_x)"
+        );
+    }
+
+    #[test]
+    fn frame_vars_follow_body_params_in_order() {
+        let frame = [fa("fv_1_a", true, true), fa("fv_2_b", true, false)];
+        assert_eq!(
+            rule("arg0, fid", &frame),
+            // both requested after the body params; only the written one is set
+            "wasm:opcode:br_if  (arg0, fid, fv:$fv_1_a, fv:$fv_2_b) -> (fv:$fv_1_a)"
+        );
+    }
+
+    #[test]
+    fn predicate_and_frame_vars_compose() {
+        let out = create_wei_match_rule(
+            "wasm:func:exit",
+            (Some(7), "fid"),
+            (None, ""),
+            &[],
+            "",
+            &[fa("fv_3_c", true, false)],
+        );
+        assert_eq!(out, "wasm:func:exit / $7(fid) / (fv:$fv_3_c)");
     }
 }

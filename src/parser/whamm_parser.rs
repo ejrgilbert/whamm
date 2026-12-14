@@ -816,9 +816,9 @@ fn handle_decl_init(pair: Pair<Rule>, line_idx: &LineIndex, err: &mut ErrorGen) 
                         );
                         return vec![];
                     }
-                    if modifiers.is_unshared || modifiers.is_report {
-                        // These vars keep their init on the decl so the verifier
-                        // can enforce that it does not read probe-local state
+                    if modifiers.is_unshared || modifiers.is_report || modifiers.is_frame {
+                        // These vars keep their init on the decl so the verifier can
+                        // enforce their rules.
                         let mut d = decl.to_owned();
                         if let Statement::VarDecl { init, .. } = &mut d {
                             *init = Some(expr);

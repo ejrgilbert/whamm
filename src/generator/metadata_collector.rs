@@ -3,7 +3,9 @@ use crate::common::error::ErrorGen;
 use crate::common::rule_tracker::RuleTracker;
 use crate::emitter::rewriting::rules::APP_BYTES_VAR_NAME;
 use crate::generator::analysis_visitor::AnalysisVisitor;
-use crate::generator::ast::{Probe, ScopeDecls, Script, StackReq, WhammParam, WhammParams};
+use crate::generator::ast::{
+    FrameAccess, Probe, ScopeDecls, Script, StackReq, WhammParam, WhammParams,
+};
 use crate::lang_features::report_vars::{BytecodeLoc, LocationData, Metadata as ReportMetadata};
 use crate::parser::intrinsics;
 use crate::parser::provider_handler::{
@@ -13,7 +15,7 @@ use crate::parser::types::{
     Annotation, BinOp, Block, CallKind, DataType, Definition, Expr, Group, Location,
     Script as ParserScript, Statement, Value, Whamm, WhammVisitor,
 };
-use crate::verifier::types::{FoldClass, Record, SymbolTable};
+use crate::verifier::types::{FoldClass, Record, SymbolTable, ValueLiveness};
 use std::collections::{HashMap, HashSet};
 
 const UNEXPECTED_ERR_MSG: &str =
@@ -105,6 +107,8 @@ pub struct MetadataCollector<'a> {
     /// Per-var count of definitions (initializer + assignments) seen so far, keyed
     /// by symbol-table record id. Drives the `fold_class` verdict.
     def_counts: HashMap<usize, u32>,
+    /// `frame` variables touched by the probe currently being visited. record id -> FrameAccess
+    curr_frame_accesses: HashMap<usize, FrameAccess>,
 }
 impl<'a> MetadataCollector<'a> {
     pub(crate) fn new(
@@ -134,6 +138,7 @@ impl<'a> MetadataCollector<'a> {
             curr_mode: Default::default(),
             curr_lib_call_args: Default::default(),
             def_counts: Default::default(),
+            curr_frame_accesses: Default::default(),
         }
     }
 
@@ -178,6 +183,38 @@ impl<'a> MetadataCollector<'a> {
     }
     fn combine_req_args(&mut self, req_args: StackReq) {
         self.get_curr_params().req_args.combine(&req_args);
+    }
+    fn note_frame_access(&mut self, name: &str, write: bool) {
+        // Frame vars are only meaningful inside a probe's predicate or body.
+        if !matches!(self.visiting, Visiting::Predicate | Visiting::Body) {
+            return;
+        }
+        let Some(rec_id) = self.table.lookup(name) else {
+            return;
+        };
+        let Some(Record::Var { ty, liveness, .. }) = self.table.get_record(rec_id) else {
+            return;
+        };
+        if *liveness != ValueLiveness::Frame {
+            return;
+        }
+        let ty = ty.clone();
+        let entry = self
+            .curr_frame_accesses
+            .entry(rec_id)
+            .or_insert_with(|| FrameAccess {
+                src_name: name.to_string(),
+                // create a module-wide unique name for this var
+                export_name: format!("fv_{rec_id}_{name}"),
+                ty,
+                read: false,
+                write: false,
+            });
+        if write {
+            entry.write = true;
+        } else {
+            entry.read = true;
+        }
     }
     fn push_metadata(&mut self, name: &str, ty: &DataType) {
         if name == APP_BYTES_VAR_NAME {
@@ -505,6 +542,7 @@ impl<'a> MetadataCollector<'a> {
                 if matches!(def, Definition::CompilerDynamic | Definition::User) {
                     self.mark_expr_as_dynamic();
                 }
+                self.note_frame_access(name, false);
 
                 // check if bound, remember in metadata!
                 self.check_strcmp &= matches!(ty, DataType::Str);
@@ -642,6 +680,7 @@ impl<'a> MetadataCollector<'a> {
                 {
                     let (def, _ty, loc) = get_def(name, self.table);
                     self.note_assignment(name);
+                    self.note_frame_access(name, true);
                     // Skip the WEI check for compiler-inserted derived-var assignments
                     // (builder_visitor marks these with Definition::CompilerDerived in the AST).
                     if *var_def != Definition::CompilerDerived
@@ -842,6 +881,7 @@ impl WhammVisitor<()> for MetadataCollector<'_> {
     fn visit_probe(&mut self, probe: &ParserProbe) {
         self.table.enter_scope_by_id(probe.scope_id); // enter probe scope directly
         self.rule_tracker.push(&format!(":{}", probe.kind.name()));
+        self.curr_frame_accesses.clear();
 
         if self.config.as_monitor_module {
             // we need to check if we support the current modes
@@ -877,6 +917,12 @@ impl WhammVisitor<()> for MetadataCollector<'_> {
         // compile which args have been requested
         self.curr_probe.metadata.body_args.process_stack_reqs();
         self.visiting = Visiting::None;
+
+        // collect frame-var accesses in a deterministic order
+        let mut accesses: Vec<FrameAccess> =
+            self.curr_frame_accesses.drain().map(|(_, v)| v).collect();
+        accesses.sort_by(|a, b| a.export_name.cmp(&b.export_name));
+        self.curr_probe.frame_accesses = accesses;
 
         self.table.pop_scope(); // exit the probe scope
         self.rule_tracker.pop();
