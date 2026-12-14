@@ -203,6 +203,26 @@ struct CalleeSig {
     loc: Option<Location>,
 }
 
+enum Coerce<'a> {
+    /// A generic operand labelled in the message (`value`/`key`/`val`).
+    Labeled(&'a str),
+    /// The `i`th argument of a call.
+    FnArg(usize),
+    /// The right-hand side of an assignment (`expected` = lhs, `actual` = rhs).
+    Assign,
+}
+impl Coerce<'_> {
+    fn mismatch(&self, expected: &DataType, actual: &DataType) -> String {
+        match self {
+            Coerce::Labeled(l) => format!(
+                "Type Mismatch, expected {l} type: {expected:?}, actual {l} type: {actual:?}"
+            ),
+            Coerce::FnArg(i) => format!("Expected type {expected:?} param {i}, got {actual:?}"),
+            Coerce::Assign => format!("Type Mismatch, lhs:{expected:?}, rhs:{actual:?}"),
+        }
+    }
+}
+
 struct TypeChecker<'a> {
     table: &'a mut SymbolTable,
     err: &'a mut ErrorGen,
@@ -215,10 +235,6 @@ struct TypeChecker<'a> {
 
     // shadowing vars already reported for current probe
     reported_bound_var_shadows: HashSet<String>,
-
-    // bookkeeping for casting
-    curr_loc: Option<Location>,
-
     // holds the declared constraint (the contract)
     type_param_constraints: HashMap<String, GenericConstraint>,
     // accumulates the tightest constraint each var actually needs from its usage in the body
@@ -237,7 +253,6 @@ impl<'a> TypeChecker<'a> {
             has_reports: false,
             rule_tracker: RuleTracker::default(),
             reported_bound_var_shadows: HashSet::default(),
-            curr_loc: None,
             type_param_constraints: HashMap::default(),
             type_param_effective: HashMap::default(),
         }
@@ -248,6 +263,67 @@ impl<'a> TypeChecker<'a> {
     fn warn<S: Spanned + ?Sized>(&mut self, msg: impl Into<String>, at: &S) {
         self.err.add_typecheck_warn(msg.into(), at.line_col());
     }
+
+    /// Reconcile `expr`'s `actual` type `expected` type.
+    fn coerce<S: Spanned + ?Sized>(
+        &mut self,
+        expr: &mut Expr,
+        expected: &DataType,
+        actual: &DataType,
+        at: &S,
+        cause: Coerce,
+    ) -> bool {
+        if expected == actual {
+            return true;
+        }
+        if expected.can_implicitly_cast() && actual.can_implicitly_cast() {
+            match expr.implicit_cast(expected) {
+                Ok(_) => true,
+                Err(msg) => {
+                    self.error(msg, at);
+                    false
+                }
+            }
+        } else {
+            self.error(cause.mismatch(expected, actual), at);
+            false
+        }
+    }
+    fn as_map<S: Spanned + ?Sized>(
+        &mut self,
+        ty: DataType,
+        at: &S,
+    ) -> Option<(Box<DataType>, Box<DataType>)> {
+        if let DataType::Map { key_ty, val_ty } = ty {
+            Some((key_ty, val_ty))
+        } else {
+            self.error("Expected Map type".to_string(), at);
+            None
+        }
+    }
+
+    /// Resolve a map variable to its `(key, value)` element types. Returns `None`
+    /// (the sub-diagnostic having already been emitted) if it isn't a known map.
+    fn resolve_map(
+        &mut self,
+        map: &str,
+        loc: &Option<Location>,
+    ) -> Option<(Box<DataType>, Box<DataType>)> {
+        let map_ty = self.lookup_var_type(map, loc).known()?;
+        self.as_map(map_ty, loc)
+    }
+
+    fn require_bool(&mut self, expr: &mut Expr, what: &str) {
+        if let InferTy::Known(ty) = self.synth(expr) {
+            if ty != DataType::Boolean {
+                self.error(
+                    format!("{what} must be of type boolean, found {ty:?}"),
+                    &*expr,
+                );
+            }
+        }
+    }
+
     fn add_local(
         &mut self,
         ty: DataType,
@@ -362,21 +438,19 @@ impl<'a> TypeChecker<'a> {
             return InferTy::Error;
         }
 
+        let label = Coerce::Labeled("value");
         if let Some(exp_ty) = cast_to {
             // Guided by assignment target: try to cast operands toward exp_ty.
             if *exp_ty == lhs.ty {
                 if lhs.ty == rhs.ty {
                     return InferTy::Known(lhs.ty);
-                } else if attempt_implicit_cast(rhs.expr, exp_ty, &rhs.ty, &full, "value", self.err)
-                {
+                } else if self.coerce(rhs.expr, exp_ty, &rhs.ty, &full, label) {
                     return InferTy::Known(exp_ty.clone());
                 }
-            } else if attempt_implicit_cast(lhs.expr, exp_ty, &lhs.ty, &full, "value", self.err) {
+            } else if self.coerce(lhs.expr, exp_ty, &lhs.ty, &full, label) {
                 return InferTy::Known(exp_ty.clone());
             }
-        } else if lhs.ty == rhs.ty
-            || attempt_implicit_cast(rhs.expr, &lhs.ty, &rhs.ty, &rhs.loc, "value", self.err)
-        {
+        } else if lhs.ty == rhs.ty || self.coerce(rhs.expr, &lhs.ty, &rhs.ty, &rhs.loc, label) {
             // No assignment context: operands just need to be mutually compatible.
             return InferTy::Known(lhs.ty);
         }
@@ -397,7 +471,13 @@ impl<'a> TypeChecker<'a> {
 
         if lhs.ty.is_numeric()
             && (lhs.ty == rhs.ty
-                || attempt_implicit_cast(rhs.expr, &lhs.ty, &rhs.ty, &rhs.loc, "value", self.err))
+                || self.coerce(
+                    rhs.expr,
+                    &lhs.ty,
+                    &rhs.ty,
+                    &rhs.loc,
+                    Coerce::Labeled("value"),
+                ))
         {
             return InferTy::Known(lhs.ty);
         }
@@ -425,7 +505,13 @@ impl<'a> TypeChecker<'a> {
             lhs.ty == rhs.ty
         };
         if types_compatible
-            || attempt_implicit_cast(rhs.expr, &lhs.ty, &rhs.ty, &rhs.loc, "value", self.err)
+            || self.coerce(
+                rhs.expr,
+                &lhs.ty,
+                &rhs.ty,
+                &rhs.loc,
+                Coerce::Labeled("value"),
+            )
         {
             InferTy::Known(DataType::Boolean)
         } else {
@@ -588,7 +674,12 @@ impl<'a> TypeChecker<'a> {
     /// Type-check a value literal against an expectation.
     /// When `exp` is `Some(ty)`, tries to implicitly cast the literal to `ty`.
     /// When `None`, returns the literal's native type unchanged.
-    fn check_value(&mut self, val: &mut Value, exp: Option<&DataType>) -> InferTy {
+    fn check_value(
+        &mut self,
+        val: &mut Value,
+        exp: Option<&DataType>,
+        loc: &Option<Location>,
+    ) -> InferTy {
         match val {
             Value::NumericLiteral { raw, fmt, token } => {
                 // When the expected type is a type parameter, resolve the literal to a default
@@ -603,10 +694,9 @@ impl<'a> TypeChecker<'a> {
                 let resolved_ty = if let Some(exp_ty) = cast_to {
                     if let Some((min, max)) = exp_ty.int_bounds() {
                         if *raw < min || *raw > max {
-                            let loc = self.curr_loc.as_ref().map(|loc| loc.line_col.clone());
                             self.error(
                                 format!("CastError: The value `{raw}` overflows for the type `{exp_ty}`. Please add an explicit cast."),
-                                &loc,
+                                loc,
                             );
                             return InferTy::Error;
                         }
@@ -630,12 +720,11 @@ impl<'a> TypeChecker<'a> {
                         InferTy::Known(resolved_ty)
                     }
                     None => {
-                        let loc = self.curr_loc.as_ref().map(|loc| loc.line_col.clone());
                         self.error(
                             format!(
                                 "TypeError: Cannot resolve numeric literal to type {resolved_ty}"
                             ),
-                            &loc,
+                            loc,
                         );
                         InferTy::Error
                     }
@@ -649,10 +738,9 @@ impl<'a> TypeChecker<'a> {
                         if let Some(ty) = ty_info.first() {
                             ty
                         } else {
-                            let loc = self.curr_loc.as_ref().map(|loc| loc.line_col.clone());
                             self.error(
                                 "TypeError: Tuple value at this location exceeded the expected tuple length.".to_string(),
-                                &loc,
+                                loc,
                             );
                             return InferTy::Error;
                         }
@@ -670,10 +758,9 @@ impl<'a> TypeChecker<'a> {
                         match val.implicit_cast(exp_ty) {
                             Ok(_) => val.ty().into(),
                             Err(msg) => {
-                                let loc = self.curr_loc.as_ref().map(|loc| loc.line_col.clone());
                                 self.error(
                                     format!("CastError: Cannot implicitly cast {msg}. Please add an explicit cast."),
-                                    &loc,
+                                    loc,
                                 );
                                 InferTy::Error
                             }
@@ -693,13 +780,12 @@ impl<'a> TypeChecker<'a> {
                 for (index, val) in vals.iter_mut().enumerate() {
                     let elem_cast_to = cast_to_elems.and_then(|tys| {
                         if index >= tys.len() {
-                            let loc = self.curr_loc.as_ref().map(|l| l.line_col.clone());
                             self.error(
                                 format!(
                                     "TypeError: Tuple value at this location exceeded the expected tuple length of: {}.",
                                     tys.len()
                                 ),
-                                &loc,
+                                loc,
                             );
                             None
                         } else {
@@ -753,14 +839,12 @@ impl<'a> TypeChecker<'a> {
                 if let Some(Some(actual)) = actual_param_tys.get(i) {
                     if expected != actual {
                         let arg = args.get_mut(i).unwrap();
-                        let arg_loc = arg.loc().clone().unwrap();
-                        attempt_implicit_cast(
+                        self.coerce(
                             arg,
                             expected,
                             actual,
-                            &Some(arg_loc.line_col),
-                            "value",
-                            self.err,
+                            &arg.line_col(),
+                            Coerce::Labeled("value"),
                         );
                     }
                 }
@@ -1012,21 +1096,7 @@ impl<'a> TypeChecker<'a> {
                     // if actual is a tuple, it's not structurally equal
                     if expected != actual {
                         let arg = args.get_mut(i).unwrap();
-                        let arg_loc = arg.loc().clone().unwrap();
-                        if expected.can_implicitly_cast() && actual.can_implicitly_cast() {
-                            // try to implicitly do a cast here
-                            if let Err(msg) = arg.implicit_cast(expected) {
-                                self.error(msg, &Some(arg_loc.line_col))
-                            }
-                        } else {
-                            self.error(
-                                format!(
-                                    "Expected type {:?} param {}, got {:?}",
-                                    expected, i, actual
-                                ),
-                                &Some(arg_loc.line_col),
-                            );
-                        }
+                        self.coerce(arg, expected, actual, &arg.line_col(), Coerce::FnArg(i));
                     }
                 }
                 _ => {
@@ -1051,10 +1121,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_expr(&mut self, expr: &mut Expr, exp: Option<&DataType>) -> InferTy {
         match expr {
-            Expr::Primitive { val, loc } => {
-                self.curr_loc = loc.clone();
-                self.check_value(val, exp)
-            }
+            Expr::Primitive { val, loc } => self.check_value(val, exp, loc),
             Expr::BinOp {
                 lhs,
                 rhs,
@@ -1373,49 +1440,26 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::MapGet { map, key, loc } => {
                 self.reject_probe_local_read_in_persistent_init(map, loc);
-                //ensure that map is a map, then get the other stuff from the map info
-                let map_ty = self.lookup_var_type(map, loc);
-                let key_ty = self.synth(key);
-                match (map_ty.clone(), key_ty.clone()) {
-                    (InferTy::Error, _) | (_, InferTy::Error) => {
-                        self.error("Can't get type of map or key".to_owned(), loc);
-                        InferTy::Error
-                    }
-                    _ => {
-                        //we know that the types are all "Known"
-                        let key_ty = key_ty.known().unwrap();
-                        let map_ty = map_ty.known().unwrap();
-                        if let DataType::Map {
-                            key_ty: map_key_ty,
-                            val_ty,
-                        } = map_ty
-                        {
-                            //ensure that the key_ty matches and the val_ty matches
-                            if key_ty != *map_key_ty {
-                                let key_loc = key.loc().clone().unwrap();
-                                if key_ty.can_implicitly_cast() && map_key_ty.can_implicitly_cast()
-                                {
-                                    // try to implicitly do a cast here
-                                    if let Err(msg) = key.implicit_cast(map_key_ty.as_ref()) {
-                                        self.error(msg, &Some(key_loc.line_col))
-                                    } else {
-                                        return InferTy::Known(*val_ty);
-                                    }
-                                } else {
-                                    self.error(
-                                        format!("Type Mismatch, expected key type: {:?}, actual key type:{:?}", map_key_ty, key_ty),
-                                        &Some(key_loc.line_col),
-                                    );
-                                }
-                                return InferTy::Error;
-                            }
-                            InferTy::Known(*val_ty)
-                        } else {
-                            self.error("Expected Map type".to_string(), loc);
-                            InferTy::Error
-                        }
+                let Some((map_key_ty, val_ty)) = self.resolve_map(map, loc) else {
+                    return InferTy::Error;
+                };
+                let Some(key_ty) = self.synth(key).known() else {
+                    return InferTy::Error;
+                };
+                // ensure that the key type matches (coercing if possible)
+                if key_ty != *map_key_ty {
+                    let key_loc = key.line_col();
+                    if !self.coerce(
+                        key,
+                        map_key_ty.as_ref(),
+                        &key_ty,
+                        &key_loc,
+                        Coerce::Labeled("key"),
+                    ) {
+                        return InferTy::Error;
                     }
                 }
+                InferTy::Known(*val_ty)
             }
             Expr::TupleGet { tuple, index, loc } => {
                 let tuple_ty = self.synth(tuple);
@@ -1453,23 +1497,7 @@ impl<'a> TypeChecker<'a> {
                 ty,
                 ..
             } => {
-                // Condition is always boolean — no cast target to propagate.
-                let cond_ty = self.synth(cond);
-                //have to clone before the "if let" block
-                let cond_ty_clone = cond_ty.clone();
-                if let InferTy::Known(ty) = cond_ty {
-                    if ty != DataType::Boolean {
-                        self.error(
-                            format!(
-                                "Condition must be of type boolean, found {:?}",
-                                cond_ty_clone.known().unwrap()
-                            )
-                            .to_owned(),
-                            &Some(cond.loc().clone().unwrap().line_col),
-                        );
-                    }
-                }
-
+                self.require_bool(cond, "Condition");
                 // Branches inherit the expectation from the enclosing assignment (if any).
                 let conseq_ty = self.check_expr(conseq, exp);
                 let alt_ty = self.check_expr(alt, exp);
@@ -1621,15 +1649,7 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
 
         // type check predicate
         if let Some(predicate) = &mut probe.predicate {
-            let predicate_loc = predicate.loc().clone().unwrap();
-            if let InferTy::Known(ty) = self.synth(predicate) {
-                if ty != DataType::Boolean {
-                    self.error(
-                        "Predicate must be of type boolean".to_owned(),
-                        &Some(predicate_loc.line_col),
-                    );
-                }
-            }
+            self.require_bool(predicate, "Predicate");
         }
 
         // type check action
@@ -1757,7 +1777,6 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
             Statement::Assign { var_id, expr, .. } => {
                 // change type in symbol table?
                 let full_loc = span(var_id.loc(), expr.loc());
-                let rhs_loc = expr.line_col();
                 // The lhs is not a restricted var-init context (statements never run under a
                 // restricted initializer), so check it with the base context.
                 let lhs_ty_op = self.synth(var_id);
@@ -1786,19 +1805,7 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                 let rhs_ty_op = self.check_expr(expr, effective_cast_to.as_ref());
 
                 if let (InferTy::Known(lhs_ty), InferTy::Known(rhs_ty)) = (lhs_ty_op, rhs_ty_op) {
-                    if lhs_ty == rhs_ty {
-                        // compatible
-                    } else if rhs_ty.can_implicitly_cast() && lhs_ty.can_implicitly_cast() {
-                        if let Err(msg) = expr.implicit_cast(&lhs_ty) {
-                            self.error(msg, &rhs_loc);
-                        }
-                    } else {
-                        // using a struct in parser to merge two locations
-                        self.error(
-                            format!("Type Mismatch, lhs:{:?}, rhs:{:?}", lhs_ty, rhs_ty),
-                            &full_loc,
-                        );
-                    }
+                    self.coerce(expr, &lhs_ty, &rhs_ty, &full_loc, Coerce::Assign);
                 }
                 None
             }
@@ -1877,14 +1884,7 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
             Statement::If {
                 cond, conseq, alt, ..
             } => {
-                if let InferTy::Known(cond_ty) = self.synth(cond) {
-                    if cond_ty != DataType::Boolean {
-                        self.error(
-                            format!("Condition must be of type boolean, found {:?}", cond_ty),
-                            &Some(cond.loc().clone().unwrap().line_col),
-                        );
-                    }
-                }
+                self.require_bool(cond, "Condition");
                 let ret_conseq = self.visit_block(conseq).and_then(InferTy::known);
                 let ret_alt = self.visit_block(alt).and_then(InferTy::known);
                 if ret_conseq == ret_alt {
@@ -1906,55 +1906,17 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
                 }
             }
             Statement::SetMap { map, key, val, loc } => {
-                //ensure that map is a map, then get the other stuff from the map info
-                let map_ty = self.lookup_var_type(map, loc);
                 let key_ty = self.synth(key);
                 let val_ty = self.synth(val);
-                match (map_ty.clone(), key_ty.clone(), val_ty.clone()) {
-                    (InferTy::Error, _, _) | (_, InferTy::Error, _) | (_, _, InferTy::Error) => {
-                        self.error("Can't get type of map, key or value".to_owned(), loc);
-                        return None;
-                    }
-                    _ => {
-                        //we know that the types are all "Known"
-                        let key_ty = key_ty.known().unwrap();
-                        let val_ty = val_ty.known().unwrap();
-                        let map_ty = map_ty.known().unwrap();
-                        if let DataType::Map {
-                            key_ty: map_key_ty,
-                            val_ty: map_val_ty,
-                        } = map_ty
-                        {
-                            //ensure that the key_ty matches and the val_ty matches
-                            if key_ty != *map_key_ty {
-                                let key_loc = Some(key.loc().clone().unwrap().line_col);
-                                attempt_implicit_cast(
-                                    key,
-                                    &map_key_ty,
-                                    &key_ty,
-                                    &key_loc,
-                                    "key",
-                                    self.err,
-                                );
-                                return None;
-                            }
-                            if val_ty != *map_val_ty {
-                                let val_loc = Some(val.loc().clone().unwrap().line_col);
-                                attempt_implicit_cast(
-                                    val,
-                                    &map_val_ty,
-                                    &val_ty,
-                                    &val_loc,
-                                    "val",
-                                    self.err,
-                                );
-                                return None;
-                            }
-                        } else {
-                            self.error("Expected Map type".to_string(), loc);
-                            return None;
-                        }
-                    }
+                let (map_key_ty, map_val_ty) = self.resolve_map(map, loc)?;
+                let (key_ty, val_ty) = (key_ty.known()?, val_ty.known()?);
+                // ensure that the key and value types match (coercing if possible)
+                if key_ty != *map_key_ty {
+                    let key_loc = key.line_col();
+                    self.coerce(key, &map_key_ty, &key_ty, &key_loc, Coerce::Labeled("key"));
+                } else if val_ty != *map_val_ty {
+                    let val_loc = val.line_col();
+                    self.coerce(val, &map_val_ty, &val_ty, &val_loc, Coerce::Labeled("val"));
                 }
                 None
             }
@@ -1990,7 +1952,7 @@ impl WhammVisitorMut<Option<InferTy>> for TypeChecker<'_> {
     }
 
     fn visit_value(&mut self, val: &mut Value) -> Option<InferTy> {
-        Some(self.check_value(val, None))
+        Some(self.check_value(val, None, &None))
     }
 }
 
@@ -2035,32 +1997,4 @@ fn span<A: Spanned + ?Sized, B: Spanned + ?Sized>(a: &A, b: &B) -> Option<LineCo
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     }
-}
-
-fn attempt_implicit_cast(
-    to_cast: &mut Expr,
-    exp_ty: &DataType,
-    actual_ty: &DataType,
-    loc: &Option<LineColLocation>,
-    name_in_err: &str,
-    err: &mut ErrorGen,
-) -> bool {
-    if exp_ty.can_implicitly_cast() && actual_ty.can_implicitly_cast() {
-        // try to implicitly do a cast here
-        return if let Err(msg) = to_cast.implicit_cast(exp_ty) {
-            err.type_check_error(msg, loc);
-            false
-        } else {
-            true
-        };
-    } else {
-        err.type_check_error(
-            format!(
-                "Type Mismatch, expected {name_in_err} type: {:?}, actual {name_in_err} type: {:?}",
-                exp_ty, actual_ty
-            ),
-            loc,
-        );
-    }
-    false
 }
